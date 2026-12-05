@@ -1,0 +1,30 @@
+import { describe, expect, it } from "vitest";
+import { generateSignedDemoEnvelopes } from "@assay/core";
+import {
+  ENSV2_ROLE_SET_TEXT,
+  ENSV2_SEPOLIA_ADDRESSES,
+  applyScorecardToEnsNode,
+  buildEnsip25Key,
+  createInitialEnsFleet,
+} from "../src/index.js";
+
+describe("@assay/ens-fleet", () => {
+  it("constructs ENSv2 Sepolia subnames with ENSIP-25 keys and ROLE_SET_TEXT updates", async () => {
+    expect(ENSV2_SEPOLIA_ADDRESSES.UniversalResolverV2).toMatch(/^0x/);
+    expect(ENSV2_ROLE_SET_TEXT).toBe(16n);
+
+    const fleet = createInitialEnsFleet();
+    const auditor = fleet["shopper-1.auditors.assay.eth"];
+    expect(auditor.textRecords[buildEnsip25Key("0x000000000000000000000000000000000000a111", 1)]).toBe(
+      "eip155:11155111:1",
+    );
+
+    const { envelopes } = await generateSignedDemoEnvelopes();
+    const q4Node = fleet["cutrate-q4.providers.assay.eth"];
+    const { updated, setTextCalldatas } = applyScorecardToEnsNode(q4Node, envelopes[1]);
+
+    expect(updated.textRecords["assay.latest.verdict"]).toBe("QUANT_DRIFT");
+    expect(setTextCalldatas).toHaveLength(3);
+    expect(setTextCalldatas[0]).toMatch(/^0x/);
+  });
+});
