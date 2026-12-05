@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { ArenaSection } from "../components/ArenaSection";
 import { DeveloperCodeSection } from "../components/DeveloperCodeSection";
 import { HeroSection } from "../components/HeroSection";
+import { LiveProbeSection } from "../components/LiveProbeSection";
 import { Navbar } from "../components/Navbar";
 import { PurityArena } from "../components/PurityArena";
 import { TelemetryAndViralSection } from "../components/TelemetryAndViralSection";
@@ -141,6 +142,7 @@ export default function AssayConsolePage() {
         onProbe={(p) => void triggerProbe(p)}
         onBuyScorecard={(p) => void triggerBuyScorecard(p)}
       />
+      <LiveProbeSection />
       <DeveloperCodeSection />
       <TelemetryAndViralSection
         onEnterArena={scrollToArena}
