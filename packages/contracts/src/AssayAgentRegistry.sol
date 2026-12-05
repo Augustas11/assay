@@ -24,6 +24,8 @@ contract AssayAgentRegistry {
 
     function registerAgent(bytes32 ensNode, string calldata metadataURI) external returns (uint256 agentId) {
         require(ensNode != bytes32(0), "Invalid ENS node");
+        uint256 existingId = nodeToAgentId[ensNode];
+        require(existingId == 0 || agents[existingId].owner == msg.sender, "ENS node already registered");
         agentId = nextAgentId++;
         agents[agentId] = AgentRecord({
             owner: msg.sender,

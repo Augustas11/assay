@@ -20,12 +20,14 @@ interface ArenaSectionProps {
     bountyEth: string;
   }) => void;
   onPostBond: (auditorEns: string, verifierTool: string) => void;
+  onSyncBondTx: (txHash: string, auditorEns: string, verifierTool: string) => void;
   onRevealTarget: () => void;
   onSubmitVerdict: (params: {
     auditorEns: string;
     verifierTool: string;
     verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
     useAssayCli: boolean;
+    scorecardInput?: string;
   }) => void;
   onSettleRound: (
     verdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP",
@@ -77,6 +79,7 @@ export function ArenaSection({
   onConnectWallet,
   onOpenRound,
   onPostBond,
+  onSyncBondTx,
   onRevealTarget,
   onSubmitVerdict,
   onSettleRound,
@@ -92,10 +95,12 @@ export function ArenaSection({
   const [newBondEth, setNewBondEth] = useState("0.005");
   const [newBountyEth, setNewBountyEth] = useState("0.01");
   const [settleTxInput, setSettleTxInput] = useState("");
+  const [syncBondTxInput, setSyncBondTxInput] = useState("");
+  const [scorecardInput, setScorecardInput] = useState("");
 
   const round = state?.arenaRound;
   const leaderboard = state?.leaderboard ?? [];
-  const isLiveMode = Boolean(round?.liveMode);
+  const isLiveMode = Boolean(round?.liveMode && state?.runtimeStatus?.mode === "live");
   const hasPersonalReveal =
     personalReveal !== null && personalReveal.roundId === (round?.roundId ?? 1);
   const effectiveEns = hasPersonalReveal
@@ -107,9 +112,15 @@ export function ArenaSection({
   const isRevealedOrSettled =
     round?.status === "REVEALED" || round?.status === "SETTLED" || hasPersonalReveal;
   const roundStatus = round?.status ?? "SEALED";
-  const chainCfg = getChainConfig(state?.runtimeStatus?.evmChainId);
-  const liveArenaAddress =
-    getConfiguredArenaAddress() ?? state?.runtimeStatus?.arenaAddress ?? null;
+  let chainCfgName = `Chain ${state?.runtimeStatus?.evmChainId ?? 8453}`;
+  try {
+    chainCfgName = getChainConfig(state?.runtimeStatus?.evmChainId).name;
+  } catch {
+    // Keep readable label if env specifies unsupported chain ID; wallet actions still fail closed.
+  }
+  const liveArenaAddress = isLiveMode
+    ? getConfiguredArenaAddress() ?? state?.runtimeStatus?.arenaAddress ?? null
+    : null;
   const txEntry = round?.entries.find((e) => Boolean(e.txHash));
 
   function handleOpenSubmit(e: React.FormEvent) {
@@ -153,7 +164,7 @@ export function ArenaSection({
                   </span>
                   <span className="rounded border border-[#333333] bg-[#141414] px-2 py-0.5 font-mono-tech text-[11px] text-[#8f8f8f]">
                     {liveArenaAddress
-                      ? `${chainCfg.name} · ${liveArenaAddress.slice(0, 6)}...${liveArenaAddress.slice(-4)}`
+                      ? `${chainCfgName} · ${liveArenaAddress.slice(0, 6)}...${liveArenaAddress.slice(-4)}`
                       : "Simulation mode"}
                   </span>
                 </div>
@@ -171,15 +182,17 @@ export function ArenaSection({
                     {showOpenForm ? "Close" : "+ Open round"}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={onConnectWallet}
-                  className="rounded border border-[#333333] bg-[#141414] px-2.5 py-1 text-[11.5px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer"
-                >
-                  {walletAddress
-                    ? `${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`
-                    : `Connect ${chainCfg.name.split(" ")[0]} wallet`}
-                </button>
+                {liveArenaAddress && (
+                  <button
+                    type="button"
+                    onClick={onConnectWallet}
+                    className="rounded border border-[#333333] bg-[#141414] px-2.5 py-1 text-[11.5px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer"
+                  >
+                    {walletAddress
+                      ? `${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`
+                      : `Connect ${chainCfgName.split(" ")[0]} wallet`}
+                  </button>
+                )}
                 <span
                   className={`text-[13px] font-semibold ${statusTextClass(
                     roundStatus,
@@ -199,7 +212,7 @@ export function ArenaSection({
                 className="rounded-[8px] border border-[#333333] bg-[#141414] p-3.5 space-y-2.5 text-[12px]"
               >
                 <div className="font-medium text-[#fbfbfb]">
-                  Sponsor a sealed audit round on {chainCfg.name}
+                  Sponsor a sealed audit round on {chainCfgName}
                 </div>
                 <input
                   type="text"
@@ -351,7 +364,7 @@ export function ArenaSection({
                   htmlFor="arena-verifier-tool"
                   className="block text-[12px] font-medium text-[#a3a3a3] mb-1.5"
                 >
-                  Verifier tool
+                  Self-reported verifier tool (unverified)
                 </label>
                 <select
                   id="arena-verifier-tool"
@@ -387,16 +400,35 @@ export function ArenaSection({
                   <ArrowUpRightIcon className="h-4 w-4" />
                 </button>
                 {isLiveMode && (
-                  <button
-                    type="button"
-                    onClick={onRevealTarget}
-                    disabled={busy !== null}
-                    className="w-full h-9 rounded-[7px] border border-[#333333] bg-[#141414] px-3 text-[12px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    {busy === "arena:reveal"
-                      ? "Signing EIP-191 reveal..."
-                      : "Already bonded? Sign to unlock endpoint"}
-                  </button>
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={onRevealTarget}
+                      disabled={busy !== null}
+                      className="w-full h-9 rounded-[7px] border border-[#333333] bg-[#141414] px-3 text-[12px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {busy === "arena:reveal"
+                        ? "Signing EIP-191 reveal..."
+                        : "Already bonded? Sign to unlock endpoint"}
+                    </button>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={syncBondTxInput}
+                        onChange={(e) => setSyncBondTxInput(e.target.value)}
+                        placeholder="0x... BondPosted txHash (recover timed-out sync)"
+                        className="flex-1 h-8 rounded border border-[#333333] bg-[#141414] px-2.5 font-mono-tech text-[11px] text-[#fbfbfb] focus:border-[#afff9f] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onSyncBondTx(syncBondTxInput, auditorEns, verifierTool)}
+                        disabled={busy !== null || !syncBondTxInput.trim()}
+                        className="rounded border border-[#333333] bg-[#141414] px-3 h-8 text-[11px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {busy === "arena:sync-bond" ? "Syncing..." : "Sync bond"}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </>
             )}
@@ -424,6 +456,25 @@ export function ArenaSection({
                   </button>
                 )}
 
+                {isLiveMode && (
+                  <div>
+                    <label
+                      htmlFor="arena-scorecard-input"
+                      className="block text-[11.5px] font-medium text-[#a3a3a3] mb-1"
+                    >
+                      Signed scorecard JSON or 0x SHA-256 commitment
+                    </label>
+                    <textarea
+                      id="arena-scorecard-input"
+                      rows={2}
+                      value={scorecardInput}
+                      onChange={(e) => setScorecardInput(e.target.value)}
+                      placeholder="Paste Assay CLI scorecard JSON or 0x... 64-hex SHA-256"
+                      className="w-full rounded-[7px] border border-[#333333] bg-[#141414] p-2 font-mono-tech text-[11px] text-[#fbfbfb] focus:outline-none focus:border-[#afff9f]"
+                    />
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <span className="text-[12px] text-[#8f8f8f]">
                     {isLiveMode ? "Submit on-chain verdict:" : "Or submit BYO verdict:"}
@@ -439,9 +490,10 @@ export function ArenaSection({
                               verifierTool,
                               verdict: v,
                               useAssayCli: false,
+                              scorecardInput,
                             })
                           }
-                          disabled={busy !== null}
+                          disabled={busy !== null || (isLiveMode && !scorecardInput.trim())}
                           className="rounded border border-[#454545] bg-[#141414] px-2.5 py-1 text-[11px] font-medium text-[#e8e8e8] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer disabled:opacity-50"
                         >
                           {v}
@@ -517,7 +569,9 @@ export function ArenaSection({
                     disabled={busy !== null}
                     className="w-full h-10 rounded-[7px] border border-[#454545] bg-[#262626] px-4 text-[13px] font-medium text-[#fbfbfb] hover:bg-[#333333] transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    {busy === "arena:reset" ? "Resetting..." : "Reset Round #04"}
+                    {busy === "arena:reset"
+                      ? "Resetting..."
+                      : `Reset Round #${String(round?.roundId ?? 4).padStart(2, "0")}`}
                   </button>
                 )}
               </div>
@@ -604,7 +658,7 @@ export function ArenaSection({
 
           <div className="border-t border-[#2b2b2b] px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
             <span>
-              Wrong verdicts forfeit their {round?.bondEth ?? "0.005"} ETH stake to accurate auditors.
+              The Assay operator posts the ground-truth verdict at settlement after the commit deadline. Wrong verdicts forfeit their {round?.bondEth ?? "0.005"} ETH stake to accurate auditors.
             </span>
             <span className="text-[#c9c9c9]">AssayArena.sol · Hedera HCS</span>
           </div>

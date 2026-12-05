@@ -1,31 +1,11 @@
-const OPEN_ROUND_SELECTOR = "0x2d7d2695";
-const POST_BOND_SELECTOR = "0xe8271fc5";
-const SUBMIT_VERDICT_SELECTOR = "0x6f2dc8d3";
-const SETTLE_ROUND_SELECTOR = "0x01d2adca";
-const CLAIM_REWARDS_SELECTOR = "0x372500ab";
-
-function padWordHex(value: bigint | number): string {
-  return BigInt(value).toString(16).padStart(64, "0");
-}
-
-function encodeDynamicString(str: string): { hex: string; byteSize: number } {
-  const bytes = new TextEncoder().encode(str);
-  const strHex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  const paddedDataLen = bytes.length === 0 ? 0 : Math.ceil(strHex.length / 64) * 64;
-  const fullHex = `${padWordHex(bytes.length)}${strHex.padEnd(paddedDataLen, "0")}`;
-  return { hex: fullHex, byteSize: fullHex.length / 2 };
-}
-
-function etherStringToWeiBigInt(amountEth: string): bigint {
-  const parts = amountEth.trim().split(".");
-  const whole = BigInt(parts[0] || "0");
-  const fracPadded = (parts[1] || "").padEnd(18, "0").slice(0, 18);
-  return whole * 10n ** 18n + BigInt(fracPadded);
-}
-
-function etherStringToWeiHex(amountEth: string): `0x${string}` {
-  return `0x${etherStringToWeiBigInt(amountEth).toString(16)}`;
-}
+import {
+  encodeClaimRewardsCalldata,
+  encodeOpenRoundCalldata,
+  encodePostBondCalldata,
+  encodeSettleRoundCalldata,
+  encodeSubmitVerdictCalldata,
+  parseStrictPositiveEther,
+} from "@assay/bloxchain-guard/abi";
 
 export function encodeBrowserOpenRoundCalldata(params: {
   targetCommitment: `0x${string}`;
@@ -33,40 +13,16 @@ export function encodeBrowserOpenRoundCalldata(params: {
   bondEth: string;
   durationSec: bigint;
 }): `0x${string}` {
-  const commitment = params.targetCommitment.replace(/^0x/, "").padStart(64, "0");
-  const modelEncoded = encodeDynamicString(params.claimedModelId);
-  const bondWei = etherStringToWeiBigInt(params.bondEth);
-  return `${OPEN_ROUND_SELECTOR}${commitment}${padWordHex(128)}${padWordHex(bondWei)}${padWordHex(params.durationSec)}${modelEncoded.hex}`;
+  return encodeOpenRoundCalldata({
+    targetCommitment: params.targetCommitment,
+    claimedModelId: params.claimedModelId,
+    bondWei: parseStrictPositiveEther(params.bondEth),
+    durationSec: params.durationSec,
+  });
 }
 
-function encodeBrowserPostBondCalldata(roundId: bigint): `0x${string}` {
-  return `${POST_BOND_SELECTOR}${padWordHex(roundId)}`;
-}
-
-function encodeBrowserSubmitVerdictCalldata(params: {
-  roundId: bigint;
-  verdictCode: number;
-  scorecardSha256: `0x${string}`;
-  toolTag: string;
-}): `0x${string}` {
-  const sha = params.scorecardSha256.replace(/^0x/, "").padStart(64, "0");
-  const toolEncoded = encodeDynamicString(params.toolTag);
-  return `${SUBMIT_VERDICT_SELECTOR}${padWordHex(params.roundId)}${padWordHex(params.verdictCode)}${sha}${padWordHex(128)}${toolEncoded.hex}`;
-}
-
-export function encodeBrowserSettleRoundCalldata(params: {
-  roundId: bigint;
-  groundTruthVerdictCode: number;
-  revealedTargetEns: string;
-  revealedEndpoint: string;
-  revealSalt: `0x${string}`;
-}): `0x${string}` {
-  const ensEncoded = encodeDynamicString(params.revealedTargetEns);
-  const urlEncoded = encodeDynamicString(params.revealedEndpoint);
-  const salt = params.revealSalt.replace(/^0x/, "").padStart(64, "0");
-  const ensOffset = 160;
-  const urlOffset = ensOffset + ensEncoded.byteSize;
-  return `${SETTLE_ROUND_SELECTOR}${padWordHex(params.roundId)}${padWordHex(params.groundTruthVerdictCode)}${padWordHex(ensOffset)}${padWordHex(urlOffset)}${salt}${ensEncoded.hex}${urlEncoded.hex}`;
+function etherStringToWeiHex(amountEth: string): `0x${string}` {
+  return `0x${parseStrictPositiveEther(amountEth).toString(16)}`;
 }
 
 /** Browser-safe SHA-256 hex digest using Web Crypto API. */
@@ -99,6 +55,15 @@ const CHAIN_MAP: Record<number, EvmChainConfig> = {
     rpcUrl: "https://mainnet.base.org",
     explorerUrl: "https://basescan.org",
     nativeName: "Ether",
+    nativeSymbol: "ETH",
+  },
+  84532: {
+    chainId: 84532,
+    chainHex: "0x14a34",
+    name: "Base Sepolia",
+    rpcUrl: "https://sepolia.base.org",
+    explorerUrl: "https://sepolia.basescan.org",
+    nativeName: "Sepolia Ether",
     nativeSymbol: "ETH",
   },
   1: {
@@ -143,7 +108,11 @@ function getEthereumProvider(): Eip1193Provider | null {
 export function getChainConfig(chainIdOverride?: number): EvmChainConfig {
   const envId = Number(process.env.NEXT_PUBLIC_ASSAY_CHAIN_ID ?? 8453);
   const id = chainIdOverride ?? (Number.isFinite(envId) && envId > 0 ? envId : 8453);
-  return CHAIN_MAP[id] ?? CHAIN_MAP[8453];
+  const cfg = CHAIN_MAP[id];
+  if (!cfg) {
+    throw new Error(`Unsupported EVM chain ID: ${id}`);
+  }
+  return cfg;
 }
 
 export function getConfiguredArenaAddress(): `0x${string}` | null {
@@ -206,6 +175,9 @@ export async function waitForWalletTxConfirmation(txHash: string): Promise<void>
     }
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
+  throw new Error(
+    `Timed out waiting for on-chain confirmation (${txHash.slice(0, 10)}...); verify the transaction in your explorer and use Sync existing bond if confirmed`,
+  );
 }
 
 /** Connect an injected EIP-1193 wallet and switch it to Assay's configured EVM chain (default Base Mainnet). */
@@ -269,7 +241,7 @@ export async function sendArenaBondTx(params: {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
   await ensureChain(provider, getChainConfig(params.chainId));
-  const data = encodeBrowserPostBondCalldata(params.roundId);
+  const data = encodePostBondCalldata(params.roundId);
   return (await provider.request({
     method: "eth_sendTransaction",
     params: [
@@ -296,7 +268,7 @@ export async function sendArenaVerdictTx(params: {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
   await ensureChain(provider, getChainConfig(params.chainId));
-  const data = encodeBrowserSubmitVerdictCalldata(params);
+  const data = encodeSubmitVerdictCalldata(params);
   return (await provider.request({
     method: "eth_sendTransaction",
     params: [
@@ -323,7 +295,13 @@ export async function sendArenaSettleRoundTx(params: {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
   await ensureChain(provider, getChainConfig(params.chainId));
-  const data = encodeBrowserSettleRoundCalldata(params);
+  const data = encodeSettleRoundCalldata({
+    roundId: params.roundId,
+    groundTruthVerdict: params.groundTruthVerdictCode,
+    revealedTargetEns: params.revealedTargetEns,
+    revealedEndpoint: params.revealedEndpoint,
+    revealSalt: params.revealSalt,
+  });
   return (await provider.request({
     method: "eth_sendTransaction",
     params: [
@@ -366,7 +344,7 @@ export async function sendArenaClaimRewardsTx(params: {
       {
         from: params.from,
         to: params.arenaAddress,
-        data: CLAIM_REWARDS_SELECTOR,
+        data: encodeClaimRewardsCalldata(),
       },
     ],
   })) as string;

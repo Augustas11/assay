@@ -44,9 +44,16 @@ contract AssayEscrowGuardTest {
     }
 
     function test_RegisterAgentReturnsSequentialId() public {
+        vm.prank(honestHost);
         uint256 id1 = registry.registerAgent(HONEST_NODE, "https://assay.example/honest.json");
+        vm.prank(cheaterHost);
         uint256 id2 = registry.registerAgent(CHEATER_NODE, "https://assay.example/cheater.json");
         require(id1 == 1 && id2 == 2, "Expected sequential agent IDs");
+
+        address attacker = address(0x9999);
+        vm.prank(attacker);
+        vm.expectRevert(bytes("ENS node already registered"));
+        registry.registerAgent(HONEST_NODE, "https://evil.example/hijack.json");
     }
 
     function test_ConsistentAttestationReleasesSettlementAfterAccountBlox1sTimelock() public {

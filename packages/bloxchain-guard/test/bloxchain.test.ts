@@ -16,6 +16,7 @@ import {
   evaluateWatchdogAction,
   getAssayBloxchainPolicy,
   isAuditorBondedOnChain,
+  parseStrictPositiveEther,
   readLatestArenaRoundId,
   readLiveArenaRoundFromChain,
   verifyArenaBondReceipt,
@@ -134,6 +135,11 @@ describe("@assay/bloxchain-guard", () => {
     expect(verdictData.length).toBeGreaterThan(200);
     expect(settleData.length).toBeGreaterThan(200);
     expect(claimData).toMatch(/^0x[0-9a-f]{8}$/i);
+
+    expect(parseStrictPositiveEther("0.005")).toBe(5_000_000_000_000_000n);
+    for (const bad of ["", "0", "-0.5", "-1", "0x10", "1.2.3", "0.0000000000000000001"]) {
+      expect(() => parseStrictPositiveEther(bad)).toThrow();
+    }
   });
 
   it("verifies BondPosted receipts and reads latest round summary via JSON-RPC", async () => {

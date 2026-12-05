@@ -55,6 +55,22 @@ export default function AssayConsolePage() {
     );
   }
 
+  function isLiveRoundActive(): boolean {
+    return Boolean(state?.arenaRound.liveMode && state?.runtimeStatus?.mode === "live");
+  }
+
+  async function refreshState(): Promise<StateSnapshot | null> {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (!res.ok) return null;
+      const snap = (await res.json()) as StateSnapshot;
+      setState(snap);
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
   async function triggerProbe(providerEns: string) {
     setBusy(`probe:${providerEns}`);
     try {
@@ -137,7 +153,7 @@ export default function AssayConsolePage() {
 
       let txHash: string | undefined;
       const arenaAddress = resolveArenaAddress();
-      if (arenaAddress) {
+      if (isLiveRoundActive() && arenaAddress) {
         const signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
         if (!walletAddress) setWalletAddress(signer);
         txHash = await sendArenaOpenRoundTx({
@@ -178,6 +194,7 @@ export default function AssayConsolePage() {
       if (openData.state) setState(openData.state);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Open round failed");
+      void refreshState();
     } finally {
       setBusy(null);
     }
@@ -188,17 +205,17 @@ export default function AssayConsolePage() {
     setWalletError(null);
     try {
       let txHash: string | undefined;
-      let signer = walletAddress;
       const arenaAddress = resolveArenaAddress();
-      if (arenaAddress && (walletAddress || state?.arenaRound.liveMode)) {
-        signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
+      if (isLiveRoundActive() && arenaAddress) {
+        const fresh = (await refreshState()) ?? state;
+        const signer = walletAddress ?? (await connectEvmWallet(fresh?.runtimeStatus?.evmChainId));
         if (!walletAddress) setWalletAddress(signer);
         txHash = await sendArenaBondTx({
           arenaAddress,
           from: signer,
-          roundId: BigInt(state?.arenaRound.roundId ?? 4),
-          bondEth: state?.arenaRound.bondEth ?? "0.005",
-          chainId: state?.runtimeStatus?.evmChainId,
+          roundId: BigInt(fresh?.arenaRound.roundId ?? 1),
+          bondEth: fresh?.arenaRound.bondEth ?? "0.005",
+          chainId: fresh?.runtimeStatus?.evmChainId,
         });
         await waitForWalletTxConfirmation(txHash);
       }
@@ -218,6 +235,40 @@ export default function AssayConsolePage() {
       if (data.state) setState(data.state);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Bond failed");
+      void refreshState();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerArenaSyncBond(
+    txHashInput: string,
+    auditorEns: string,
+    verifierTool: string,
+  ) {
+    setBusy("arena:sync-bond");
+    setWalletError(null);
+    try {
+      const txHash = txHashInput.trim();
+      if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+        throw new Error("Enter a valid 32-byte 0x... BondPosted transaction hash");
+      }
+      const res = await fetch("/api/arena", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "bond",
+          auditorEns,
+          verifierTool,
+          txHash,
+        }),
+      });
+      const data = (await res.json()) as { state?: StateSnapshot; error?: string };
+      if (!res.ok) throw new Error(data.error ?? "Bond sync failed");
+      if (data.state) setState(data.state);
+    } catch (err) {
+      setWalletError(err instanceof Error ? err.message : "Sync bond failed");
+      void refreshState();
     } finally {
       setBusy(null);
     }
@@ -257,6 +308,7 @@ export default function AssayConsolePage() {
       });
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Reveal failed");
+      void refreshState();
     } finally {
       setBusy(null);
     }
@@ -267,6 +319,7 @@ export default function AssayConsolePage() {
     verifierTool: string;
     verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
     useAssayCli: boolean;
+    scorecardInput?: string;
   }) {
     setBusy("arena:submit");
     setWalletError(null);
@@ -274,16 +327,22 @@ export default function AssayConsolePage() {
       let txHash: string | undefined;
       const arenaAddress = resolveArenaAddress();
       const chosenVerdict = params.verdict ?? "QUANT_DRIFT";
-      if (arenaAddress && (walletAddress || state?.arenaRound.liveMode)) {
+      if (isLiveRoundActive() && arenaAddress) {
+        const rawScorecard = params.scorecardInput?.trim() ?? "";
+        if (!rawScorecard) {
+          throw new Error(
+            "Paste your Assay scorecard JSON or 32-byte 0x scorecardSha256 before submitting on-chain",
+          );
+        }
+        const scorecardSha256 = /^0x[0-9a-fA-F]{64}$/.test(rawScorecard)
+          ? (rawScorecard as `0x${string}`)
+          : await sha256BrowserHex(rawScorecard);
         const signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
         if (!walletAddress) setWalletAddress(signer);
-        const scorecardSha256 = await sha256BrowserHex(
-          `${state?.arenaRound.roundId ?? 1}:${params.auditorEns}:${chosenVerdict}:${params.verifierTool}:${Date.now()}`,
-        );
         txHash = await sendArenaVerdictTx({
           arenaAddress,
           from: signer,
-          roundId: BigInt(state?.arenaRound.roundId ?? 4),
+          roundId: BigInt(state?.arenaRound.roundId ?? 1),
           verdictCode: VERDICT_CODE_MAP[chosenVerdict],
           scorecardSha256,
           toolTag: params.verifierTool,
@@ -302,6 +361,7 @@ export default function AssayConsolePage() {
       if (data.state) setState(data.state);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Submit verdict failed");
+      void refreshState();
     } finally {
       setBusy(null);
     }
@@ -329,6 +389,7 @@ export default function AssayConsolePage() {
       if (data.state) setState(data.state);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Settle failed");
+      void refreshState();
     } finally {
       setBusy(null);
     }
@@ -339,8 +400,8 @@ export default function AssayConsolePage() {
     setWalletError(null);
     try {
       const arenaAddress = resolveArenaAddress();
-      if (!arenaAddress) {
-        throw new Error("Arena contract address is not configured");
+      if (!arenaAddress || !isLiveRoundActive()) {
+        throw new Error("Live on-chain Arena contract is not active");
       }
       const signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
       if (!walletAddress) setWalletAddress(signer);
@@ -361,6 +422,7 @@ export default function AssayConsolePage() {
       if (data.state) setState(data.state);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Claim rewards failed");
+      void refreshState();
     } finally {
       setBusy(null);
     }
@@ -413,6 +475,9 @@ export default function AssayConsolePage() {
         onOpenRound={(params) => void triggerArenaOpenRound(params)}
         onPostBond={(auditorEns, verifierTool) =>
           void triggerArenaBond(auditorEns, verifierTool)
+        }
+        onSyncBondTx={(txHash, auditorEns, verifierTool) =>
+          void triggerArenaSyncBond(txHash, auditorEns, verifierTool)
         }
         onRevealTarget={() => void triggerArenaReveal()}
         onSubmitVerdict={(params) => void triggerArenaSubmit(params)}

@@ -18,12 +18,13 @@ export function HeroSection({
   onEnterArena,
 }: HeroSectionProps) {
   const round = state?.arenaRound;
+  const roundNum = String(round?.roundId ?? 4).padStart(2, "0");
   const roundStatusLabel =
     round?.status === "SETTLED"
-      ? "ROUND #04 · SETTLED"
+      ? `ROUND #${roundNum} · SETTLED`
       : round?.status === "REVEALED"
-        ? "ROUND #04 · TARGET UNLOCKED"
-        : "ROUND #04 · SEALED TARGET";
+        ? `ROUND #${roundNum} · TARGET UNLOCKED`
+        : `ROUND #${roundNum} · SEALED TARGET`;
 
   const commitmentShort = round?.targetCommitment
     ? `${round.targetCommitment.slice(0, 8)}...${round.targetCommitment.slice(-4)}`
@@ -129,7 +130,7 @@ export function HeroSection({
               href="#arena"
               className="text-[#afff9f] hover:underline underline-offset-4"
             >
-              Enter Round #04
+              Enter Round #{roundNum}
             </a>
           </p>
         </div>
