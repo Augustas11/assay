@@ -525,4 +525,96 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
       },
     );
   });
+
+  it("self-calibrates differential thresholds when a reference endpoint varies slightly across runs", async () => {
+    const verifier = createAssayAip3Verifier();
+    let refCallIdx = 0;
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const prompt = body.messages?.[0]?.content ?? "";
+        const pass = Math.floor(refCallIdx / 4);
+        refCallIdx += 1;
+
+        // Pass 0 (target run), Pass 1 (ref pass 1), Pass 2 (ref pass 2) alternate slightly on 3 probes -> ~67% self-agreement
+        const answer =
+          pass % 2 === 0
+            ? answerForPrompt(prompt, "exact")
+            : answerForPrompt(prompt, "drifted");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+          includeLogprobs: false,
+          model: "zai-org/glm-5.3-flash-uncensored",
+          reasoningContent: `Thinking -> ${answer}`,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (noisySelfUrl) => {
+        // Control run against itself must pass as CONSISTENT despite ~67% ref self-agreement
+        const controlRes = await verifier.runAudit({
+          modelId: "zai-org/glm-5.3-flash-uncensored",
+          sellerEndpoint: noisySelfUrl,
+          referenceEndpoint: noisySelfUrl,
+        });
+        expect(controlRes.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
+        expect(controlRes.diagnostics.referenceSelfAgreement).toBeLessThan(0.8);
+        expect(controlRes.diagnostics.referenceSelfAgreement).toBeGreaterThan(0.5);
+        expect(controlRes.diagnostics.calibratedConsistentThreshold).toBeLessThan(0.8);
+        expect(controlRes.diagnostics.referenceAgreementRate).toBeGreaterThanOrEqual(
+          controlRes.diagnostics.calibratedConsistentThreshold!,
+        );
+        expect(controlRes.scorecard.verdict).toBe("CONSISTENT");
+        expect(controlRes.verdict).toBe("SAME");
+      },
+    );
+  });
+
+  it("flags PARTIAL_MISMATCH when target returns reasoning on 2/4 probes vs 4/4 on reference", async () => {
+    const verifier = createAssayAip3Verifier();
+    let targetIdx = 0;
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+          includeLogprobs: false,
+          model: "zai-org/glm-5.3-flash-uncensored",
+          reasoningContent: `Ref thinking -> ${answer}`,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (refUrl) => {
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            const idx = targetIdx++;
+            const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "zai-org/glm-5.3-flash-uncensored",
+              reasoningContent: idx < 2 ? `Partial thinking -> ${answer}` : undefined,
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          },
+          async (partialTargetUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              sellerEndpoint: partialTargetUrl,
+              referenceEndpoint: refUrl,
+            });
+            expect(res.diagnostics.targetReasoningTraces).toBe(2);
+            expect(res.diagnostics.referenceReasoningTraces).toBe(4);
+            expect(res.diagnostics.reasoningParity).toBe("PARTIAL_MISMATCH");
+            expect(
+              res.diagnostics.findings.some((f) => f.includes("2/4") && f.includes("4/4")),
+            ).toBe(true);
+          },
+        );
+      },
+    );
+  });
 });

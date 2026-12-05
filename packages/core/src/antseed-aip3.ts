@@ -33,6 +33,7 @@ export type ModelIdBindingStatus =
 /** Parity between target reasoning traces and reference reasoning traces. */
 export type ReasoningParityStatus =
   | "MATCH"
+  | "PARTIAL_MISMATCH"
   | "MISSING_ON_TARGET"
   | "EXTRA_ON_TARGET"
   | "UNKNOWN";
@@ -58,6 +59,9 @@ export interface LiveProbeDiagnostics {
   reasoningParity?: ReasoningParityStatus;
   referenceAgreementRate?: number;
   exactMatchRate?: number;
+  referenceSelfAgreement?: number;
+  calibratedConsistentThreshold?: number;
+  calibratedSwapThreshold?: number;
   selfReportedLogprobsIgnored: boolean;
   probeSummaries: LiveProbeSampleSummary[];
   findings: string[];
@@ -75,6 +79,7 @@ export interface Aip3VerifierContext {
   referenceModelId?: string;
   referenceApiKey?: string;
   referenceMode?: "auto" | "differential" | "prefill";
+  calibrateReference?: boolean;
   concurrency?: number;
   maxRetries?: number;
 }
@@ -210,7 +215,7 @@ export function compareWithKbfAuditor(
       diagnostics?.modelIdStatus === "VARIANT_MISMATCH"
         ? `response model ID mismatch caught (${diagnostics.observedModels.join(", ") || "unknown"})`
         : diagnostics?.verificationMode === "REFERENCE_DIFFERENTIAL"
-          ? `reference agreement ${(Number(diagnostics.referenceAgreementRate ?? 0) * 100).toFixed(1)}% exposed ${scorecard.verdict}`
+          ? `reference agreement ${(Number(diagnostics.referenceAgreementRate ?? 0) * 100).toFixed(1)}% diverged from supplied reference (${scorecard.verdict})`
           : `silent ${scorecard.verdict} caught by reference token logprobs`;
     return {
       kbfVerdict,
@@ -655,7 +660,14 @@ function buildDiagnosticsFindings(params: {
   selfReportedLogprobsIgnored: boolean;
   sellerRejectedLogprobs?: boolean;
   reasoningParity?: ReasoningParityStatus;
+  targetReasoningTraces: number;
+  referenceReasoningTraces?: number;
+  probeCount: number;
   referenceAgreementRate?: number;
+  referenceSelfAgreement?: number;
+  calibratedConsistentThreshold?: number;
+  calibratedSwapThreshold?: number;
+  verdict: AuditVerdict;
 }): string[] {
   const findings: string[] = [];
 
@@ -695,6 +707,10 @@ function buildDiagnosticsFindings(params: {
     findings.push(
       "Target emitted reasoning traces while reference did not.",
     );
+  } else if (params.reasoningParity === "PARTIAL_MISMATCH") {
+    findings.push(
+      `Partial reasoning parity mismatch: target returned reasoning on ${params.targetReasoningTraces}/${params.probeCount} probes vs reference ${params.referenceReasoningTraces ?? 0}/${params.probeCount}.`,
+    );
   }
 
   if (
@@ -704,6 +720,23 @@ function buildDiagnosticsFindings(params: {
     findings.push(
       `Reference differential text agreement: ${(params.referenceAgreementRate * 100).toFixed(1)}%.`,
     );
+    if (
+      typeof params.referenceSelfAgreement === "number" &&
+      typeof params.calibratedConsistentThreshold === "number" &&
+      typeof params.calibratedSwapThreshold === "number"
+    ) {
+      findings.push(
+        `Reference self-consistency: ${(params.referenceSelfAgreement * 100).toFixed(1)}% (calibrated consistent>=${(params.calibratedConsistentThreshold * 100).toFixed(1)}%, swap<${(params.calibratedSwapThreshold * 100).toFixed(1)}%).`,
+      );
+    }
+    if (
+      (params.verdict === "QUANT_DRIFT" || params.verdict === "MODEL_SWAP") &&
+      params.modelIdStatus !== "VARIANT_MISMATCH"
+    ) {
+      findings.push(
+        "Output divergence reflects different quantization, fine-tune, or upstream weights relative to the supplied reference deployment.",
+      );
+    }
   }
 
   if (params.verificationMode === "UNANCHORED_PREFLIGHT" && params.modelIdStatus !== "VARIANT_MISMATCH" && params.capabilityPassed) {
@@ -772,6 +805,9 @@ export async function probeOpenAiCompatibleEndpoint(
   let reasoningParity: ReasoningParityStatus | undefined;
   let referenceAgreementRate: number | undefined;
   let exactMatchRate: number | undefined;
+  let referenceSelfAgreement: number | undefined;
+  let calibratedConsistentThreshold: number | undefined;
+  let calibratedSwapThreshold: number | undefined;
 
   const probeSummaries: LiveProbeSampleSummary[] = targetOutcomes.map((o) => ({
     sampleId: o.probe.id,
@@ -874,29 +910,81 @@ export async function probeOpenAiCompatibleEndpoint(
       referenceReasoningTraces = refOutcomes.filter(
         (o) => o.reasoningPresent,
       ).length;
-      if (referenceReasoningTraces > 0 && targetReasoningTraces === 0) {
+      if (targetReasoningTraces === referenceReasoningTraces) {
+        reasoningParity = "MATCH";
+      } else if (referenceReasoningTraces > 0 && targetReasoningTraces === 0) {
         reasoningParity = "MISSING_ON_TARGET";
       } else if (referenceReasoningTraces === 0 && targetReasoningTraces > 0) {
         reasoningParity = "EXTRA_ON_TARGET";
       } else {
-        reasoningParity = "MATCH";
+        reasoningParity = "PARTIAL_MISMATCH";
+      }
+
+      const calibrate = ctx.calibrateReference !== false;
+      let refOutcomes2: EndpointProbeOutcome[] | undefined;
+      if (calibrate) {
+        refOutcomes2 = await runWithConcurrency(
+          DEFAULT_LIVE_PROBES,
+          concurrency,
+          (probe) =>
+            fetchChatProbe(refChatUrl, refModelId, probe, {
+              apiKey: ctx.referenceApiKey,
+              timeoutMs,
+              maxRetries,
+              requestLogprobs: false,
+              label: "Reference",
+            }),
+        );
+        const selfScores = refOutcomes.map((out1, idx) =>
+          computeTextAgreement(out1.response, refOutcomes2![idx].response),
+        );
+        referenceSelfAgreement = Number(
+          (
+            selfScores.reduce((sum, score) => sum + score, 0) /
+            selfScores.length
+          ).toFixed(6),
+        );
+        calibratedConsistentThreshold = Number(
+          Math.min(0.8, Math.max(0.55, referenceSelfAgreement * 0.88)).toFixed(
+            4,
+          ),
+        );
+        calibratedSwapThreshold = Number(
+          Math.min(0.45, Math.max(0.3, referenceSelfAgreement * 0.58)).toFixed(
+            4,
+          ),
+        );
+      } else {
+        calibratedConsistentThreshold = 0.8;
+        calibratedSwapThreshold = 0.45;
       }
 
       const agreements = targetOutcomes.map((targetOut, idx) => {
-        const refOut = refOutcomes[idx];
-        const score = computeTextAgreement(refOut.response, targetOut.response);
-        probeSummaries[idx].referencePreview = previewText(refOut.response);
+        const refOut1 = refOutcomes[idx];
+        const score1 = computeTextAgreement(refOut1.response, targetOut.response);
+        const score2 = refOutcomes2
+          ? computeTextAgreement(refOutcomes2[idx].response, targetOut.response)
+          : 0;
+        const score = Math.max(score1, score2);
+        probeSummaries[idx].referencePreview = previewText(refOut1.response);
         probeSummaries[idx].agreementScore = score;
         return score;
       });
 
       const exactCount = targetOutcomes.filter((targetOut, idx) => {
         const a = targetOut.response.trim().replace(/\s+/g, " ").toLowerCase();
-        const b = refOutcomes[idx].response
+        if (!a) return false;
+        const b1 = refOutcomes[idx].response
           .trim()
           .replace(/\s+/g, " ")
           .toLowerCase();
-        return a.length > 0 && a === b;
+        const b2 = refOutcomes2
+          ? refOutcomes2[idx].response
+              .trim()
+              .replace(/\s+/g, " ")
+              .toLowerCase()
+          : "";
+        return a === b1 || a === b2;
       }).length;
 
       referenceAgreementRate = Number(
@@ -913,10 +1001,10 @@ export async function probeOpenAiCompatibleEndpoint(
         modelIdStatus === "VARIANT_MISMATCH" ||
         (refCapabilityPassed && !targetCapabilityPassed) ||
         !targetCapabilityPassed ||
-        referenceAgreementRate < 0.45
+        referenceAgreementRate < calibratedSwapThreshold
       ) {
         differentialVerdictOverride = "MODEL_SWAP";
-      } else if (referenceAgreementRate < 0.8) {
+      } else if (referenceAgreementRate < calibratedConsistentThreshold) {
         differentialVerdictOverride = "QUANT_DRIFT";
       } else {
         differentialVerdictOverride = "CONSISTENT";
@@ -959,7 +1047,14 @@ export async function probeOpenAiCompatibleEndpoint(
     selfReportedLogprobsIgnored: logprobsSupported,
     sellerRejectedLogprobs,
     reasoningParity,
+    targetReasoningTraces,
+    referenceReasoningTraces,
+    probeCount: DEFAULT_LIVE_PROBES.length,
     referenceAgreementRate,
+    referenceSelfAgreement,
+    calibratedConsistentThreshold,
+    calibratedSwapThreshold,
+    verdict: scorecard.verdict,
   });
 
   const diagnostics: LiveProbeDiagnostics = {
@@ -971,6 +1066,9 @@ export async function probeOpenAiCompatibleEndpoint(
     reasoningParity,
     referenceAgreementRate,
     exactMatchRate,
+    referenceSelfAgreement,
+    calibratedConsistentThreshold,
+    calibratedSwapThreshold,
     selfReportedLogprobsIgnored: logprobsSupported,
     probeSummaries,
     findings,
