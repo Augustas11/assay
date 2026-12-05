@@ -42,6 +42,30 @@ describe("@assay/core", () => {
         honest.ed25519PublicKeyPem,
       ),
     ).toBe(false);
+
+    // Non-128-hex trailing garbage rejected strictly (P3)
+    expect(
+      verifyScorecardEd25519(
+        honest.scorecard,
+        `${honest.ed25519Signature}zz`,
+        honest.ed25519PublicKeyPem,
+      ),
+    ).toBe(false);
+
+    // Future-dated windowEnd beyond 300s clock skew fails audit.fresh (P2-10)
+    const futureCard = {
+      ...honest.scorecard,
+      windowEnd: honest.scorecard.windowStart + 10_000,
+    };
+    const futureClaims = verifyStapledScorecard(
+      futureCard,
+      honest.ed25519Signature,
+      honest.ed25519PublicKeyPem,
+      futureCard.providerEns,
+      futureCard.claimedModelId,
+      honest.scorecard.windowStart + 100,
+    );
+    expect(futureClaims["audit.fresh"]).toBe(false);
   });
 
   it("catches silent Q4_K_M quantization even when capability probes pass 100%", async () => {

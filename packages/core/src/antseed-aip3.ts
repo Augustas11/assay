@@ -1,5 +1,6 @@
 import {
   buildEip712Attestation,
+  canonicalizeJson,
   deriveEd25519PublicKeyPem,
   generateEd25519Keypair,
   sha256Hex,
@@ -135,6 +136,7 @@ export interface Aip3AuditResult {
   eip712Attestation?: AssayEip712Attestation;
   eip712Signature?: `0x${string}`;
   eip712Signer?: `0x${string}`;
+  eip712Domain?: { chainId: number; verifyingContract: `0x${string}` };
   claims: Aip3VerificationClaims;
   comparison: KbfVsAssayComparison;
   diagnostics: LiveProbeDiagnostics;
@@ -1142,6 +1144,7 @@ export async function probeOpenAiCompatibleEndpoint(
   let prefillFailureReason: string | undefined;
   let usedReferenceCache = false;
   let builtReferenceCache: ReferenceDifferentialCache | undefined;
+  let referenceHashSha256: string | undefined;
 
   const probeSummaries: LiveProbeSampleSummary[] = targetOutcomes.map((o) => ({
     sampleId: o.probe.id,
@@ -1164,8 +1167,17 @@ export async function probeOpenAiCompatibleEndpoint(
   let referenceMinTokens = 6;
 
   if (ctx.referenceCache) {
+    if (
+      ctx.referenceCache.modelId.trim().toLowerCase() !==
+      ctx.modelId.trim().toLowerCase()
+    ) {
+      throw new Error(
+        `Reference cache modelId '${ctx.referenceCache.modelId}' does not match target modelId '${ctx.modelId}'`,
+      );
+    }
     usedReferenceCache = true;
     verificationMode = "REFERENCE_DIFFERENTIAL";
+    referenceHashSha256 = sha256Hex(canonicalizeJson(ctx.referenceCache));
     const cachedById = new Map(
       ctx.referenceCache.probes.map((p) => [p.sampleId, p]),
     );
@@ -1190,11 +1202,17 @@ export async function probeOpenAiCompatibleEndpoint(
 
     referenceSelfAgreement = ctx.referenceCache.referenceSelfAgreement;
     const defaultThresholds = calibrateDifferentialThresholds(referenceSelfAgreement);
-    calibratedConsistentThreshold =
+    const rawConsistent =
       ctx.referenceCache.calibratedConsistentThreshold ??
       defaultThresholds.consistentThreshold;
-    calibratedSwapThreshold =
+    const rawSwap =
       ctx.referenceCache.calibratedSwapThreshold ?? defaultThresholds.swapThreshold;
+    calibratedConsistentThreshold = Number(
+      Math.min(0.92, Math.max(0.6, rawConsistent)).toFixed(4),
+    );
+    calibratedSwapThreshold = Number(
+      Math.min(0.6, Math.max(0.35, rawSwap)).toFixed(4),
+    );
 
     const differentialIndices = DEFAULT_LIVE_PROBES.map((p, idx) =>
       p.includeInDifferential !== false ? idx : -1,
@@ -1483,6 +1501,11 @@ export async function probeOpenAiCompatibleEndpoint(
       }
       referenceMinTokens = 0;
     }
+    referenceHashSha256 = sha256Hex(
+      builtReferenceCache
+        ? canonicalizeJson(builtReferenceCache)
+        : `${refModelId}@${refEndpoint}`,
+    );
   }
 
   const windowEnd = Math.floor(Date.now() / 1000);
@@ -1504,6 +1527,10 @@ export async function probeOpenAiCompatibleEndpoint(
     auditorId: "assay-prefill-verifier.auditors.assay.eth",
     hcsTopicId: ctx.hcsTopicId ?? "unanchored-local",
     hcsSequence: ctx.hcsSequence ?? 0,
+    verificationMode,
+    referenceHashSha256,
+    referenceAgreementRate,
+    referenceSelfAgreement,
   });
 
   if (differentialVerdictOverride) {
@@ -1571,16 +1598,21 @@ export async function probeOpenAiCompatibleEndpoint(
   let eip712Attestation: AssayEip712Attestation | undefined;
   let eip712Signature: `0x${string}` | undefined;
   let eip712Signer: `0x${string}` | undefined;
+  let eip712Domain: { chainId: number; verifyingContract: `0x${string}` } | undefined;
   if (ctx.eip712PrivateKey) {
+    const chainId = ctx.eip712ChainId ?? 11155111;
+    const verifyingContract =
+      ctx.eip712VerifyingContract ?? "0x000000000000000000000000000000000000a55a";
     eip712Attestation = buildEip712Attestation(scorecard, scorecardSha256);
     const signed = await signScorecardEip712(
       eip712Attestation,
       ctx.eip712PrivateKey,
-      ctx.eip712ChainId,
-      ctx.eip712VerifyingContract,
+      chainId,
+      verifyingContract,
     );
     eip712Signature = signed.signature;
     eip712Signer = signed.signer;
+    eip712Domain = { chainId, verifyingContract };
   }
 
   const comparison = compareWithKbfAuditor(scorecard, diagnostics);
@@ -1594,7 +1626,9 @@ export async function probeOpenAiCompatibleEndpoint(
     scorecardSha256,
     ed25519Signature: signatureHex,
     ed25519PublicKeyPem: publicKeyPem,
-    ...(eip712Attestation ? { eip712Attestation, eip712Signature, eip712Signer } : {}),
+    ...(eip712Attestation
+      ? { eip712Attestation, eip712Signature, eip712Signer, eip712Domain }
+      : {}),
     claims,
     comparison,
     diagnostics,

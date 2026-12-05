@@ -29,6 +29,10 @@ export function scoreEvidenceBundle(
     prevScorecardSha256?: string;
     hcsTopicId?: string;
     hcsSequence?: number;
+    verificationMode?: AssayScorecard["verificationMode"];
+    referenceHashSha256?: string;
+    referenceAgreementRate?: number;
+    referenceSelfAgreement?: number;
   } = {},
 ): AssayScorecard {
   const byClass: Partial<Record<SamplingClass, ClassMetrics>> = {};
@@ -137,6 +141,14 @@ export function scoreEvidenceBundle(
       "0x0000000000000000000000000000000000000000000000000000000000000000",
     hcsTopicId: options.hcsTopicId ?? "0.0.5004021",
     hcsSequence: options.hcsSequence ?? 1,
+    ...(options.verificationMode ? { verificationMode: options.verificationMode } : {}),
+    ...(options.referenceHashSha256 ? { referenceHashSha256: options.referenceHashSha256 } : {}),
+    ...(typeof options.referenceAgreementRate === "number"
+      ? { referenceAgreementRate: options.referenceAgreementRate }
+      : {}),
+    ...(typeof options.referenceSelfAgreement === "number"
+      ? { referenceSelfAgreement: options.referenceSelfAgreement }
+      : {}),
   };
 }
 
@@ -158,8 +170,11 @@ export function verifyStapledScorecard(
     scorecard.claimedModelId === expectedModelId;
   if (!bindingValid) reasons.push("Provider ENS or model binding mismatch");
 
-  const freshValid = nowSec <= scorecard.windowEnd + maxAgeSec;
-  if (!freshValid) reasons.push("Scorecard freshness window expired");
+  const freshValid =
+    scorecard.windowStart <= scorecard.windowEnd &&
+    scorecard.windowEnd <= nowSec + 300 &&
+    nowSec <= scorecard.windowEnd + maxAgeSec;
+  if (!freshValid) reasons.push("Scorecard freshness window invalid or expired");
 
   const consistentValid = scorecard.verdict === "CONSISTENT";
   if (!consistentValid) reasons.push(`Non-consistent verdict: ${scorecard.verdict}`);

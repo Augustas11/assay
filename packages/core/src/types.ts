@@ -70,6 +70,10 @@ export interface AssayScorecard {
   prevScorecardSha256: string;
   hcsTopicId: string;
   hcsSequence: number;
+  verificationMode?: "REFERENCE_PREFILL" | "REFERENCE_DIFFERENTIAL" | "UNANCHORED_PREFLIGHT";
+  referenceHashSha256?: string;
+  referenceAgreementRate?: number;
+  referenceSelfAgreement?: number;
 }
 
 export interface AssayEip712Attestation {

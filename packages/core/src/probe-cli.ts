@@ -47,6 +47,8 @@ interface ProbeCliArgs {
   outPath?: string;
   signingKey?: string;
   eip712Key?: `0x${string}`;
+  eip712ChainId?: number;
+  eip712Contract?: `0x${string}`;
   hcsTopicId?: string;
   hcsSequence?: number;
   concurrency: number;
@@ -62,6 +64,8 @@ interface VerifyCliArgs {
   expectedEns?: string;
   expectedModel?: string;
   expectedSigner?: string;
+  eip712ChainId?: number;
+  eip712Contract?: `0x${string}`;
   pubkeyPath?: string;
   maxAgeSec: number;
   allowDiff: boolean;
@@ -184,6 +188,10 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
     calibrateReference: true,
     signingKey: process.env.ASSAY_SIGNING_KEY_PEM,
     eip712Key: process.env.ASSAY_EIP712_PRIVATE_KEY as `0x${string}` | undefined,
+    eip712ChainId: process.env.ASSAY_EIP712_CHAIN_ID
+      ? Number(process.env.ASSAY_EIP712_CHAIN_ID)
+      : undefined,
+    eip712Contract: process.env.ASSAY_EIP712_CONTRACT as `0x${string}` | undefined,
     concurrency: 1,
     timeoutMs: 30_000,
     failOnDiff: false,
@@ -317,6 +325,26 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
         i = res.nextIndex;
         break;
       }
+      case "--eip712-chain-id": {
+        const res = consumeValue(tokens, i, "--eip712-chain-id");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          throw new CliArgError(`Invalid --eip712-chain-id '${res.value}'; expected positive integer`);
+        }
+        args.eip712ChainId = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      case "--eip712-contract": {
+        const res = consumeValue(tokens, i, "--eip712-contract");
+        const trimmed = res.value.trim();
+        if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) {
+          throw new CliArgError("Invalid --eip712-contract; expected 0x-prefixed 20-byte EVM address");
+        }
+        args.eip712Contract = trimmed as `0x${string}`;
+        i = res.nextIndex;
+        break;
+      }
       case "--hcs-topic": {
         const res = consumeValue(tokens, i, "--hcs-topic");
         args.hcsTopicId = res.value.trim();
@@ -419,6 +447,26 @@ function parseVerifyArgs(argv: string[]): VerifyCliArgs {
         i = res.nextIndex;
         break;
       }
+      case "--eip712-chain-id": {
+        const res = consumeValue(tokens, i, "--eip712-chain-id");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          throw new CliArgError(`Invalid --eip712-chain-id '${res.value}'; expected positive integer`);
+        }
+        args.eip712ChainId = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      case "--eip712-contract": {
+        const res = consumeValue(tokens, i, "--eip712-contract");
+        const trimmed = res.value.trim();
+        if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed)) {
+          throw new CliArgError("Invalid --eip712-contract; expected 0x-prefixed 20-byte EVM address");
+        }
+        args.eip712Contract = trimmed as `0x${string}`;
+        i = res.nextIndex;
+        break;
+      }
       case "--pubkey":
       case "--expected-pubkey": {
         const res = consumeValue(tokens, i, flag);
@@ -466,6 +514,8 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
       "  --signing-key <path-or-pem>   Persistent Ed25519 PKCS#8 private key for repeatable auditor identity",
       "  --eip712-key <0x-hex>         Optional EVM private key to sign AssayEscrowGuard EIP-712 attestation",
+      "  --eip712-chain-id <n>         Required with --eip712-key: EVM chain ID for EIP-712 domain",
+      "  --eip712-contract <0x-addr>   Required with --eip712-key: AssayEscrowGuard address for EIP-712 domain",
       "  --hcs-topic <id>              Optional HCS topic ID stamp (default: unanchored-local)",
       "  --hcs-seq <n>                 Optional HCS sequence number (default: 0)",
       "  --concurrency <n>             Max concurrent probe requests per endpoint (default: 1)",
@@ -492,6 +542,8 @@ function printVerifyUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --expected-ens <ens>          Assert provider ENS binding (defaults to scorecard.providerEns)",
       "  --expected-model <id>         Assert claimed model ID binding (defaults to scorecard.claimedModelId)",
       "  --expected-signer <0x-addr>   Require EIP-712 signature recovered from this EVM address",
+      "  --eip712-chain-id <n>         EIP-712 chain ID (overrides/validates scorecard eip712Domain)",
+      "  --eip712-contract <0x-addr>   EIP-712 verifying contract address",
       "  --pubkey, --expected-pubkey   Expected Ed25519 SPKI public key PEM file or inline PEM",
       "  --max-age-sec <n>             Max scorecard age in seconds (default: 604800 / 7d)",
       "  --allow-diff                  Exit 0 if signature+binding+fresh pass even when verdict != CONSISTENT",
@@ -767,21 +819,44 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
       !args.expectedSigner ||
       parsed.eip712Signer.toLowerCase() === args.expectedSigner.toLowerCase();
 
-    const sigOk = await verifyScorecardEip712(
-      expectedAttestation,
-      parsed.eip712Signature,
-      parsed.eip712Signer,
-    );
+    const effectiveChainId = args.eip712ChainId ?? parsed.eip712Domain?.chainId;
+    const effectiveContract = args.eip712Contract ?? parsed.eip712Domain?.verifyingContract;
+    const domainConflict =
+      (args.eip712ChainId !== undefined &&
+        parsed.eip712Domain?.chainId !== undefined &&
+        args.eip712ChainId !== parsed.eip712Domain.chainId) ||
+      (args.eip712Contract !== undefined &&
+        parsed.eip712Domain?.verifyingContract !== undefined &&
+        args.eip712Contract.toLowerCase() !==
+          parsed.eip712Domain.verifyingContract.toLowerCase());
 
-    eip712Valid = attFieldsMatch && signerMatch && sigOk;
-    if (!attFieldsMatch) {
-      claims.reasons.push("EIP-712 attestation fields diverge from scorecard contents");
-    } else if (!signerMatch) {
+    if (domainConflict) {
+      eip712Valid = false;
+      claims.reasons.push("EIP-712 domain flags conflict with embedded scorecard eip712Domain");
+    } else if (!effectiveChainId || !effectiveContract) {
+      eip712Valid = false;
       claims.reasons.push(
-        `EIP-712 signer mismatch (found ${parsed.eip712Signer}, expected ${args.expectedSigner})`,
+        "EIP-712 signature present without domain (--eip712-chain-id and --eip712-contract required)",
       );
-    } else if (!sigOk) {
-      claims.reasons.push("EIP-712 attestation signature invalid");
+    } else {
+      const sigOk = await verifyScorecardEip712(
+        expectedAttestation,
+        parsed.eip712Signature,
+        parsed.eip712Signer,
+        effectiveChainId,
+        effectiveContract,
+      );
+
+      eip712Valid = attFieldsMatch && signerMatch && sigOk;
+      if (!attFieldsMatch) {
+        claims.reasons.push("EIP-712 attestation fields diverge from scorecard contents");
+      } else if (!signerMatch) {
+        claims.reasons.push(
+          `EIP-712 signer mismatch (found ${parsed.eip712Signer}, expected ${args.expectedSigner})`,
+        );
+      } else if (!sigOk) {
+        claims.reasons.push("EIP-712 attestation signature invalid");
+      }
     }
   }
 
@@ -892,6 +967,17 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     process.exit(1);
   }
 
+  if (args.eip712Key && (!args.eip712ChainId || !args.eip712Contract)) {
+    const msg =
+      "Signing with --eip712-key requires explicit --eip712-chain-id and --eip712-contract (no implicit testnet/placeholder defaults)";
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exit(1);
+  }
+
   let signingPrivateKeyPem: string | undefined;
   let loadedCache: ReferenceDifferentialCache | undefined;
   let targets: BatchTargetEntry[] | null = null;
@@ -940,6 +1026,8 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             timeoutMs: args.timeoutMs,
             signingPrivateKeyPem,
             eip712PrivateKey: args.eip712Key,
+            eip712ChainId: args.eip712ChainId,
+            eip712VerifyingContract: args.eip712Contract,
             hcsTopicId: args.hcsTopicId,
             hcsSequence: args.hcsSequence,
           });
@@ -1022,6 +1110,8 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       timeoutMs: args.timeoutMs,
       signingPrivateKeyPem,
       eip712PrivateKey: args.eip712Key,
+      eip712ChainId: args.eip712ChainId,
+      eip712VerifyingContract: args.eip712Contract,
       hcsTopicId: args.hcsTopicId,
       hcsSequence: args.hcsSequence,
     });

@@ -196,7 +196,20 @@ describe("Assay standalone CLI", () => {
       writeFileSync(pubkeyPath, keypair.publicKeyPem, "utf8");
 
       await withTestServers(async ({ baseUrl }) => {
+        // Requiring explicit --eip712-chain-id and --eip712-contract when --eip712-key is passed (P1-7)
+        const missingDomain = await runCli([
+          `--url=${baseUrl}/honest/v1`,
+          "--model=Qwen/Qwen2.5-1.5B-Instruct",
+          `--reference-url=${baseUrl}/ref/v1`,
+          "--eip712-key",
+          DEMO_AUDITOR_EVM_KEY,
+          "--json",
+        ]);
+        expect(missingDomain.code).toBe(1);
+        expect(JSON.parse(missingDomain.stdout).code).toBe("INVALID_ARGS");
+
         // Honest run (--fail-on-diff -> exit 0)
+        const eip712Contract = "0x1111111111111111111111111111111111111111";
         const honest = await runCli([
           `--url=${baseUrl}/honest/v1`,
           "--model=Qwen/Qwen2.5-1.5B-Instruct",
@@ -205,6 +218,10 @@ describe("Assay standalone CLI", () => {
           keyPath,
           "--eip712-key",
           DEMO_AUDITOR_EVM_KEY,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
           "--out",
           outPath,
           "--fail-on-diff",
@@ -236,8 +253,18 @@ describe("Assay standalone CLI", () => {
         expect(verifyUnpinnedJson.trustPinned).toBe(false);
         expect(verifyUnpinnedJson.selfConsistentOnly).toBe(true);
 
-        // Offline verify succeeds when pinned to expected public key
-        const verifyOk = await runCli(["verify", outPath, "--pubkey", pubkeyPath, "--json"]);
+        // Offline verify succeeds when pinned to expected public key + matching EIP-712 domain
+        const verifyOk = await runCli([
+          "verify",
+          outPath,
+          "--pubkey",
+          pubkeyPath,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
+          "--json",
+        ]);
         expect(verifyOk.code).toBe(0);
         const verifyOkJson = JSON.parse(verifyOk.stdout) as {
           verified: boolean;
@@ -249,6 +276,19 @@ describe("Assay standalone CLI", () => {
         expect(verifyOkJson.trustPinned).toBe(true);
         expect(verifyOkJson.selfConsistentOnly).toBe(false);
         expect(verifyOkJson.eip712Valid).toBe(true);
+
+        // Wrong EIP-712 chain ID fails verification cleanly
+        const wrongChain = await runCli([
+          "verify",
+          outPath,
+          "--pubkey",
+          pubkeyPath,
+          "--eip712-chain-id",
+          "1",
+          "--json",
+        ]);
+        expect(wrongChain.code).toBe(2);
+        expect(JSON.parse(wrongChain.stdout).eip712Valid).toBe(false);
 
         // Tamper scorecard contents -> verify fails with exit 2
         const tampered = JSON.parse(readFileSync(outPath, "utf8")) as {

@@ -57,6 +57,9 @@ export function verifyScorecardEd25519(
   signatureHex: string,
   publicKeyPem: string,
 ): boolean {
+  if (!/^[0-9a-fA-F]{128}$/.test(signatureHex)) {
+    return false;
+  }
   try {
     const jcs = canonicalizeJson(scorecard);
     return verify(

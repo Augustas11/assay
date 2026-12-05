@@ -909,6 +909,8 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
               ),
             ).toBe(true);
             expect(firstRun.referenceCache?.probes).toHaveLength(9);
+            expect(firstRun.scorecard.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
+            expect(firstRun.scorecard.referenceHashSha256).toMatch(/^0x[0-9a-f]{64}$/);
             const callsBeforeCacheReuse = refChatCalls;
 
             const cachedRun = await verifier.runAudit({
@@ -920,6 +922,28 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             expect(refChatCalls).toBe(callsBeforeCacheReuse);
             expect(cachedRun.verdict).toBe("SAME");
             expect(cachedRun.ed25519PublicKeyPem).toBe(keypair.publicKeyPem);
+
+            // Poisoned threshold (0) in cache is clamped to safe floor (>= 0.60 consistent, >= 0.35 swap) and mismatched modelId rejected (P2-6)
+            const poisonedCache = {
+              ...firstRun.referenceCache!,
+              calibratedConsistentThreshold: 0,
+              calibratedSwapThreshold: 0,
+            };
+            const clampedRun = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+              sellerEndpoint: targetUrl,
+              referenceCache: poisonedCache,
+            });
+            expect(clampedRun.diagnostics.calibratedConsistentThreshold).toBeGreaterThanOrEqual(0.6);
+            expect(clampedRun.diagnostics.calibratedSwapThreshold).toBeGreaterThanOrEqual(0.35);
+
+            await expect(
+              verifier.runAudit({
+                modelId: "other/wrong-model",
+                sellerEndpoint: targetUrl,
+                referenceCache: firstRun.referenceCache,
+              }),
+            ).rejects.toThrow(/does not match target modelId/);
           },
         );
       },
