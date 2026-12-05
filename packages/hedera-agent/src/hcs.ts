@@ -11,6 +11,25 @@ import {
   TopicMessageSubmitTransaction,
 } from "@hashgraph/sdk";
 
+export type HederaNetworkId = "hedera:mainnet" | "hedera:testnet";
+
+export interface HederaLedgerStatus {
+  network: HederaNetworkId;
+  simulate: boolean;
+  hederaConnected: boolean;
+  scorecardTopicId: string;
+  pnlTopicId: string;
+  mirrorBaseUrl: string;
+}
+
+export interface HederaLedgerSnapshot {
+  seqCounter: number;
+  scorecardTopicId: string;
+  pnlTopicId: string;
+  messages: HcsLedgerMessage[];
+  pnlRecords: PnLRecord[];
+}
+
 export interface HcsLedgerMessage {
   topicId: string;
   sequence: number;
@@ -30,7 +49,15 @@ export interface PnLSummary {
   amortizationFactor: number;
 }
 
+function cleanEnvValue(value?: string): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes("YOUR_")) return undefined;
+  return trimmed;
+}
+
 export class HederaAuditLedger {
+  private readonly network: HederaNetworkId;
   private readonly simulate: boolean;
   private readonly mirrorBaseUrl: string;
   private readonly client: Client | null = null;
@@ -38,10 +65,11 @@ export class HederaAuditLedger {
   private pnlTopicId: string;
   private seqCounter = 0;
 
-  public readonly messages: HcsLedgerMessage[] = [];
-  public readonly pnlRecords: PnLRecord[] = [];
+  public messages: HcsLedgerMessage[] = [];
+  public pnlRecords: PnLRecord[] = [];
 
   constructor(options: {
+    network?: HederaNetworkId;
     simulate?: boolean;
     accountId?: string;
     privateKey?: string;
@@ -49,26 +77,82 @@ export class HederaAuditLedger {
     pnlTopicId?: string;
     mirrorBaseUrl?: string;
   } = {}) {
-    this.mirrorBaseUrl =
-      options.mirrorBaseUrl ??
-      process.env.HEDERA_MIRROR_NODE ??
-      "https://testnet.mirrornode.hedera.com";
-    this.scorecardTopicId =
-      options.scorecardTopicId ??
-      process.env.ASSAY_HCS_SCORECARD_TOPIC ??
-      "0.0.5004021";
-    this.pnlTopicId =
-      options.pnlTopicId ?? process.env.ASSAY_HCS_PNL_TOPIC ?? "0.0.5004022";
+    this.network =
+      options.network ??
+      (process.env.HEDERA_NETWORK === "hedera:mainnet"
+        ? "hedera:mainnet"
+        : "hedera:testnet");
 
-    const hasCreds = Boolean(options.accountId && options.privateKey);
+    const defaultMirror =
+      this.network === "hedera:mainnet"
+        ? "https://mainnet-public.mirrornode.hedera.com"
+        : "https://testnet.mirrornode.hedera.com";
+
+    this.mirrorBaseUrl =
+      cleanEnvValue(options.mirrorBaseUrl ?? process.env.HEDERA_MIRROR_NODE) ??
+      defaultMirror;
+    this.scorecardTopicId =
+      cleanEnvValue(
+        options.scorecardTopicId ?? process.env.ASSAY_HCS_SCORECARD_TOPIC,
+      ) ?? "0.0.5004021";
+    this.pnlTopicId =
+      cleanEnvValue(options.pnlTopicId ?? process.env.ASSAY_HCS_PNL_TOPIC) ??
+      "0.0.5004022";
+
+    const accountId = cleanEnvValue(
+      options.accountId ?? process.env.HEDERA_ACCOUNT_ID,
+    );
+    const privateKey = cleanEnvValue(
+      options.privateKey ?? process.env.HEDERA_PRIVATE_KEY,
+    );
+    const hasCreds = Boolean(accountId && privateKey);
     this.simulate = options.simulate ?? !hasCreds;
 
-    if (!this.simulate && options.accountId && options.privateKey) {
-      this.client = Client.forTestnet();
-      this.client.setOperator(
-        options.accountId,
-        PrivateKey.fromStringECDSA(options.privateKey),
-      );
+    if (!this.simulate && accountId && privateKey) {
+      this.client =
+        this.network === "hedera:mainnet"
+          ? Client.forMainnet()
+          : Client.forTestnet();
+      this.client.setOperator(accountId, PrivateKey.fromStringECDSA(privateKey));
+    }
+  }
+
+  getStatus(): HederaLedgerStatus {
+    return {
+      network: this.network,
+      simulate: this.simulate,
+      hederaConnected: this.client !== null,
+      scorecardTopicId: this.scorecardTopicId,
+      pnlTopicId: this.pnlTopicId,
+      mirrorBaseUrl: this.mirrorBaseUrl,
+    };
+  }
+
+  exportLedger(): HederaLedgerSnapshot {
+    return {
+      seqCounter: this.seqCounter,
+      scorecardTopicId: this.scorecardTopicId,
+      pnlTopicId: this.pnlTopicId,
+      messages: [...this.messages],
+      pnlRecords: [...this.pnlRecords],
+    };
+  }
+
+  hydrateLedger(snapshot: Partial<HederaLedgerSnapshot>): void {
+    if (typeof snapshot.seqCounter === "number") {
+      this.seqCounter = snapshot.seqCounter;
+    }
+    if (snapshot.scorecardTopicId && !process.env.ASSAY_HCS_SCORECARD_TOPIC) {
+      this.scorecardTopicId = snapshot.scorecardTopicId;
+    }
+    if (snapshot.pnlTopicId && !process.env.ASSAY_HCS_PNL_TOPIC) {
+      this.pnlTopicId = snapshot.pnlTopicId;
+    }
+    if (Array.isArray(snapshot.messages)) {
+      this.messages = [...snapshot.messages];
+    }
+    if (Array.isArray(snapshot.pnlRecords)) {
+      this.pnlRecords = [...snapshot.pnlRecords];
     }
   }
 

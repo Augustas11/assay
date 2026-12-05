@@ -23,7 +23,13 @@ import {
   getAssayBloxchainPolicy,
   type ProviderEscrowView,
 } from "@assay/bloxchain-guard";
-import { HederaAuditLedger, type HcsLedgerMessage, type PnLSummary } from "./hcs.js";
+import {
+  HederaAuditLedger,
+  type HcsLedgerMessage,
+  type HederaLedgerSnapshot,
+  type HederaNetworkId,
+  type PnLSummary,
+} from "./hcs.js";
 import { buildHederaX402Challenge, simulateX402Settlement } from "./x402.js";
 
 export type ArenaVerdict = "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
@@ -35,6 +41,30 @@ export interface ArenaEntry {
   verdict: ArenaVerdict | null;
   latencyMs: number;
   payoutHbar: number;
+  txHash?: string;
+}
+
+export interface AssayRuntimeStatus {
+  mode: "live" | "simulation";
+  evmChainId: number;
+  evmChainName: string;
+  hederaNetwork: HederaNetworkId;
+  hederaConnected: boolean;
+  scorecardTopicId: string;
+  pnlTopicId: string;
+  arenaAddress: string | null;
+  escrowGuardAddress: string | null;
+}
+
+export interface AssayClearinghouseSnapshot {
+  prevScorecardSha: `0x${string}`;
+  scorecards: Record<string, SignedScorecardEnvelope>;
+  viralCards: Record<string, ViralReceiptCard>;
+  ensFleet: Record<string, EnsFleetNode>;
+  escrows: Record<string, ProviderEscrowView>;
+  arenaRound: ArenaRoundState;
+  leaderboard: AuditorLeaderboardRow[];
+  ledger: HederaLedgerSnapshot;
 }
 
 export interface ArenaRoundState {
@@ -66,6 +96,7 @@ export interface AuditorLeaderboardRow {
 export interface AssayClearinghouseState {
   auditorEns: string;
   simulateMode: boolean;
+  runtimeStatus: AssayRuntimeStatus;
   providers: string[];
   bundles: Record<string, EvidenceBundle>;
   scorecards: Record<string, SignedScorecardEnvelope>;
@@ -175,11 +206,26 @@ function createInitialLeaderboard(): AuditorLeaderboardRow[] {
   ];
 }
 
+function resolveEvmChainName(chainId: number): string {
+  switch (chainId) {
+    case 8453:
+      return "Base Mainnet";
+    case 1:
+      return "Ethereum Mainnet";
+    case 295:
+      return "Hedera Mainnet";
+    case 11155111:
+      return "Sepolia";
+    default:
+      return `EVM Chain ${chainId}`;
+  }
+}
+
 export class AssayClearinghouse {
   private readonly edKeys = generateEd25519Keypair();
   private readonly bundles: Record<string, EvidenceBundle> = {};
-  private readonly scorecards: Record<string, SignedScorecardEnvelope> = {};
-  private readonly viralCards: Record<string, ViralReceiptCard> = {};
+  private scorecards: Record<string, SignedScorecardEnvelope> = {};
+  private viralCards: Record<string, ViralReceiptCard> = {};
   private ensFleet: Record<string, EnsFleetNode>;
   private escrows: Record<string, ProviderEscrowView>;
   private arenaRound: ArenaRoundState;
@@ -189,10 +235,13 @@ export class AssayClearinghouse {
   public readonly ledger: HederaAuditLedger;
   public readonly simulateMode: boolean;
 
-  constructor(options: { simulate?: boolean } = {}) {
+  constructor(options: { simulate?: boolean; network?: HederaNetworkId } = {}) {
     this.simulateMode =
       options.simulate ?? process.env.ASSAY_SIMULATE_X402 !== "0";
-    this.ledger = new HederaAuditLedger({ simulate: this.simulateMode });
+    this.ledger = new HederaAuditLedger({
+      simulate: this.simulateMode,
+      network: options.network,
+    });
     this.ensFleet = createInitialEnsFleet();
     this.escrows = createInitialEscrowStates();
     this.arenaRound = createInitialArenaRound();
@@ -206,6 +255,7 @@ export class AssayClearinghouse {
   async postArenaBond(
     auditorEns = "your-agent.auditors.assay.eth",
     verifierTool = "assay-prefill-cli",
+    txHash?: string,
   ): Promise<{
     arenaRound: ArenaRoundState;
     leaderboard: AuditorLeaderboardRow[];
@@ -213,6 +263,7 @@ export class AssayClearinghouse {
   }> {
     const cleanAuditor = auditorEns.trim() || "your-agent.auditors.assay.eth";
     const cleanTool = verifierTool.trim() || "assay-prefill-cli";
+    const cleanTxHash = txHash?.trim() || undefined;
 
     if (this.arenaRound.status === "SETTLED") {
       throw new Error("Round already settled; reset round first");
@@ -227,6 +278,7 @@ export class AssayClearinghouse {
         toolTag: cleanTool,
         bondEth: this.arenaRound.bondEth,
         revealedTargetEns: TARGET_PROVIDER_ENS,
+        ...(cleanTxHash ? { txHash: cleanTxHash } : {}),
       },
     );
 
@@ -240,6 +292,7 @@ export class AssayClearinghouse {
     if (existingEntry) {
       existingEntry.toolTag = cleanTool;
       existingEntry.status = "BONDED";
+      if (cleanTxHash) existingEntry.txHash = cleanTxHash;
     } else {
       this.arenaRound.entries.push({
         auditorEns: cleanAuditor,
@@ -248,6 +301,7 @@ export class AssayClearinghouse {
         verdict: null,
         latencyMs: 280,
         payoutHbar: 0,
+        ...(cleanTxHash ? { txHash: cleanTxHash } : {}),
       });
     }
 
@@ -283,6 +337,7 @@ export class AssayClearinghouse {
     verifierTool?: string;
     verdict?: ArenaVerdict;
     useAssayCli?: boolean;
+    txHash?: string;
   }): Promise<{
     arenaRound: ArenaRoundState;
     leaderboard: AuditorLeaderboardRow[];
@@ -339,6 +394,7 @@ export class AssayClearinghouse {
       actorEntry.toolTag = cleanTool;
       actorEntry.verdict = submittedVerdict;
       actorEntry.latencyMs = latencyMs;
+      if (params.txHash?.trim()) actorEntry.txHash = params.txHash.trim();
     }
 
     const winners = this.arenaRound.entries.filter(
@@ -549,10 +605,64 @@ export class AssayClearinghouse {
     };
   }
 
+  exportSnapshot(): AssayClearinghouseSnapshot {
+    return {
+      prevScorecardSha: this.prevScorecardSha,
+      scorecards: { ...this.scorecards },
+      viralCards: { ...this.viralCards },
+      ensFleet: { ...this.ensFleet },
+      escrows: { ...this.escrows },
+      arenaRound: this.arenaRound,
+      leaderboard: [...this.leaderboard],
+      ledger: this.ledger.exportLedger(),
+    };
+  }
+
+  hydrateSnapshot(snapshot: Partial<AssayClearinghouseSnapshot>): void {
+    if (snapshot.prevScorecardSha) {
+      this.prevScorecardSha = snapshot.prevScorecardSha;
+    }
+    if (snapshot.scorecards) this.scorecards = { ...snapshot.scorecards };
+    if (snapshot.viralCards) this.viralCards = { ...snapshot.viralCards };
+    if (snapshot.ensFleet) this.ensFleet = { ...snapshot.ensFleet };
+    if (snapshot.escrows) this.escrows = { ...snapshot.escrows };
+    if (snapshot.arenaRound) this.arenaRound = snapshot.arenaRound;
+    if (Array.isArray(snapshot.leaderboard)) {
+      this.leaderboard = [...snapshot.leaderboard];
+    }
+    if (snapshot.ledger) {
+      this.ledger.hydrateLedger(snapshot.ledger);
+    }
+  }
+
   getState(): AssayClearinghouseState {
+    const ledgerStatus = this.ledger.getStatus();
+    const rawChainId = Number(process.env.NEXT_PUBLIC_ASSAY_CHAIN_ID ?? 8453);
+    const evmChainId = Number.isFinite(rawChainId) && rawChainId > 0 ? rawChainId : 8453;
+    const arenaAddress =
+      process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim() || null;
+    const escrowGuardAddress =
+      process.env.NEXT_PUBLIC_ASSAY_ESCROW_GUARD_ADDRESS?.trim() ||
+      process.env.ASSAY_ESCROW_GUARD_ADDRESS?.trim() ||
+      null;
+
     return {
       auditorEns: "shopper-1.auditors.assay.eth",
       simulateMode: this.simulateMode,
+      runtimeStatus: {
+        mode: !ledgerStatus.simulate && ledgerStatus.hederaConnected ? "live" : "simulation",
+        evmChainId,
+        evmChainName: resolveEvmChainName(evmChainId),
+        hederaNetwork: ledgerStatus.network,
+        hederaConnected: ledgerStatus.hederaConnected,
+        scorecardTopicId: ledgerStatus.scorecardTopicId,
+        pnlTopicId: ledgerStatus.pnlTopicId,
+        arenaAddress,
+        escrowGuardAddress:
+          escrowGuardAddress && escrowGuardAddress !== "0x0000000000000000000000000000000000000000"
+            ? escrowGuardAddress
+            : null,
+      },
       providers: Object.keys(this.bundles),
       bundles: this.bundles,
       scorecards: this.scorecards,

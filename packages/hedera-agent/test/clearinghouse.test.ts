@@ -77,4 +77,33 @@ describe("AssayClearinghouse Bonded Arena", () => {
     expect(third.pnlSummary.scorecardSalesCount).toBe(3);
     expect(third.pnlSummary.netProfitHbar).toBeCloseTo(0.01, 4);
   });
+
+  it("tracks EVM txHash, selects Hedera Mainnet mirror node, and roundtrips state snapshots", async () => {
+    const ch = new AssayClearinghouse({ simulate: true, network: "hedera:mainnet" });
+    expect(ch.ledger.getStatus().mirrorBaseUrl).toBe(
+      "https://mainnet-public.mirrornode.hedera.com",
+    );
+    expect(ch.getState().runtimeStatus.evmChainId).toBe(8453);
+    expect(ch.getState().runtimeStatus.evmChainName).toBe("Base Mainnet");
+
+    const sampleTx = `0x${"cd".repeat(32)}`;
+    const bondRes = await ch.postArenaBond(
+      "base-auditor.eth",
+      "assay-prefill-cli",
+      sampleTx,
+    );
+    const bondedEntry = bondRes.arenaRound.entries.find(
+      (e) => e.auditorEns === "base-auditor.eth",
+    );
+    expect(bondedEntry?.txHash).toBe(sampleTx);
+
+    const snapshot = ch.exportSnapshot();
+    const restored = new AssayClearinghouse({ simulate: true, network: "hedera:mainnet" });
+    restored.hydrateSnapshot(snapshot);
+    expect(restored.getState().arenaRound.status).toBe("REVEALED");
+    expect(
+      restored.getState().arenaRound.entries.find((e) => e.auditorEns === "base-auditor.eth")
+        ?.txHash,
+    ).toBe(sampleTx);
+  });
 });
