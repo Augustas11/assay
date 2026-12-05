@@ -1,0 +1,34 @@
+import { describe, expect, it } from "vitest";
+import { generateSignedDemoEnvelopes } from "@assay/core";
+import {
+  BLOXCHAIN_SEPOLIA_ADDRESSES,
+  createInitialEscrowStates,
+  evaluateWatchdogAction,
+  getAssayBloxchainPolicy,
+} from "../src/index.js";
+
+describe("@assay/bloxchain-guard", () => {
+  it("configures AccountBlox 1s timelock policy and releases vs freezes accurately", async () => {
+    const policy = getAssayBloxchainPolicy();
+    expect(policy.accountTemplateAddress).toBe(BLOXCHAIN_SEPOLIA_ADDRESSES.AccountBlox);
+    expect(policy.timelockFloorSec).toBe(1);
+
+    const { envelopes } = await generateSignedDemoEnvelopes();
+    const escrows = createInitialEscrowStates();
+
+    const honestAfter = evaluateWatchdogAction(
+      escrows["honest-fp16.providers.assay.eth"],
+      envelopes[0],
+    );
+    expect(honestAfter.status).toBe("SETTLED");
+    expect(honestAfter.lastCalldataPreview).toMatch(/^0x/);
+
+    const cheatAfter = evaluateWatchdogAction(
+      escrows["cutrate-q4.providers.assay.eth"],
+      envelopes[1],
+    );
+    expect(cheatAfter.status).toBe("FROZEN_DISPUTE");
+    expect(cheatAfter.queuedSettlementEth).toBe("0.00");
+    expect(cheatAfter.lastActionNote).toContain("QUANT_DRIFT");
+  });
+});
