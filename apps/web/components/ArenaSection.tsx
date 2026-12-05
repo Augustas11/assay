@@ -11,6 +11,13 @@ interface ArenaSectionProps {
   walletAddress: `0x${string}` | null;
   walletError: string | null;
   onConnectWallet: () => void;
+  onOpenRound: (params: {
+    targetEns: string;
+    endpointUrl: string;
+    claimedModelId: string;
+    bondEth: string;
+    bountyEth: string;
+  }) => void;
   onPostBond: (auditorEns: string, verifierTool: string) => void;
   onSubmitVerdict: (params: {
     auditorEns: string;
@@ -18,6 +25,8 @@ interface ArenaSectionProps {
     verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
     useAssayCli: boolean;
   }) => void;
+  onSettleRound: (verdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP") => void;
+  onClaimRewards: () => void;
   onResetRound: () => void;
 }
 
@@ -60,21 +69,43 @@ export function ArenaSection({
   walletAddress,
   walletError,
   onConnectWallet,
+  onOpenRound,
   onPostBond,
   onSubmitVerdict,
+  onSettleRound,
+  onClaimRewards,
   onResetRound,
 }: ArenaSectionProps) {
   const [auditorEns, setAuditorEns] = useState("your-agent.auditors.assay.eth");
   const [verifierTool, setVerifierTool] = useState("assay-prefill-cli");
+  const [showOpenForm, setShowOpenForm] = useState(false);
+  const [newTargetEns, setNewTargetEns] = useState("host-01.providers.assay.eth");
+  const [newEndpointUrl, setNewEndpointUrl] = useState("");
+  const [newModelId, setNewModelId] = useState("zai-org/glm-5.3-flash-uncensored");
+  const [newBondEth, setNewBondEth] = useState("0.005");
+  const [newBountyEth, setNewBountyEth] = useState("0.01");
 
   const round = state?.arenaRound;
   const leaderboard = state?.leaderboard ?? [];
+  const isLiveMode = Boolean(round?.liveMode);
   const isRevealedOrSettled = round?.status === "REVEALED" || round?.status === "SETTLED";
   const roundStatus = round?.status ?? "SEALED";
   const chainCfg = getChainConfig(state?.runtimeStatus?.evmChainId);
   const liveArenaAddress =
     getConfiguredArenaAddress() ?? state?.runtimeStatus?.arenaAddress ?? null;
   const txEntry = round?.entries.find((e) => Boolean(e.txHash));
+
+  function handleOpenSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    onOpenRound({
+      targetEns: newTargetEns,
+      endpointUrl: newEndpointUrl,
+      claimedModelId: newModelId,
+      bondEth: newBondEth,
+      bountyEth: newBountyEth,
+    });
+    setShowOpenForm(false);
+  }
 
   return (
     <section
@@ -94,14 +125,14 @@ export function ArenaSection({
       </div>
 
       <div className="rounded-[12px] border border-[#333333] bg-[#1c1c1c] grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
-        {/* Left 5-Col: Active Blinded Round #04 */}
+        {/* Left 5-Col: Active Blinded Round */}
         <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-[#333333] p-6 flex flex-col justify-between space-y-6">
           <div className="space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[15px] font-semibold text-[#fbfbfb]">
-                    Round #0{round?.roundId ?? 4}
+                    Round #{String(round?.roundId ?? 4).padStart(2, "0")}
                   </span>
                   <span className="rounded border border-[#333333] bg-[#141414] px-2 py-0.5 font-mono-tech text-[11px] text-[#8f8f8f]">
                     {liveArenaAddress
@@ -113,7 +144,16 @@ export function ArenaSection({
                   One hidden AI endpoint claiming FP16 weights
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                {liveArenaAddress && (
+                  <button
+                    type="button"
+                    onClick={() => setShowOpenForm((v) => !v)}
+                    className="rounded border border-[#333333] bg-[#141414] px-2 py-1 text-[11px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer"
+                  >
+                    {showOpenForm ? "Close" : "+ Open round"}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onConnectWallet}
@@ -136,6 +176,66 @@ export function ArenaSection({
               <p className="text-[12px] text-rose-400 leading-snug">{walletError}</p>
             )}
 
+            {showOpenForm && (
+              <form
+                onSubmit={handleOpenSubmit}
+                className="rounded-[8px] border border-[#333333] bg-[#141414] p-3.5 space-y-2.5 text-[12px]"
+              >
+                <div className="font-medium text-[#fbfbfb]">
+                  Sponsor a sealed audit round on {chainCfg.name}
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={newTargetEns}
+                  onChange={(e) => setNewTargetEns(e.target.value)}
+                  placeholder="host-01.providers.assay.eth"
+                  className="w-full h-8 rounded border border-[#333333] bg-[#1c1c1c] px-2.5 text-[#fbfbfb] font-mono-tech focus:border-[#afff9f] focus:outline-none"
+                />
+                <input
+                  type="url"
+                  required
+                  value={newEndpointUrl}
+                  onChange={(e) => setNewEndpointUrl(e.target.value)}
+                  placeholder="https://hidden-host.example/v1/chat/completions"
+                  className="w-full h-8 rounded border border-[#333333] bg-[#1c1c1c] px-2.5 text-[#fbfbfb] font-mono-tech focus:border-[#afff9f] focus:outline-none"
+                />
+                <input
+                  type="text"
+                  required
+                  value={newModelId}
+                  onChange={(e) => setNewModelId(e.target.value)}
+                  placeholder="Claimed model ID"
+                  className="w-full h-8 rounded border border-[#333333] bg-[#1c1c1c] px-2.5 text-[#fbfbfb] font-mono-tech focus:border-[#afff9f] focus:outline-none"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={newBondEth}
+                    onChange={(e) => setNewBondEth(e.target.value)}
+                    placeholder="Bond ETH (0.005)"
+                    className="h-8 rounded border border-[#333333] bg-[#1c1c1c] px-2.5 text-[#fbfbfb] font-mono-tech focus:border-[#afff9f] focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    required
+                    value={newBountyEth}
+                    onChange={(e) => setNewBountyEth(e.target.value)}
+                    placeholder="Bounty ETH (0.01)"
+                    className="h-8 rounded border border-[#333333] bg-[#1c1c1c] px-2.5 text-[#fbfbfb] font-mono-tech focus:border-[#afff9f] focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy !== null}
+                  className="w-full h-8 rounded bg-[#afff9f] text-[#1a1a1a] font-semibold hover:bg-[#90f77c] cursor-pointer disabled:opacity-50"
+                >
+                  {busy === "arena:open" ? "Opening round..." : "Seal target & open on-chain"}
+                </button>
+              </form>
+            )}
+
             <div className="divide-y divide-[#2b2b2b] border-y border-[#2b2b2b] text-[13px] tabular-nums">
               <div className="flex justify-between gap-4 py-2.5">
                 <span className="text-[#8f8f8f]">Target hash</span>
@@ -154,7 +254,7 @@ export function ArenaSection({
                   }`}
                 >
                   {isRevealedOrSettled
-                    ? round?.revealedTargetEns ?? "cutrate-q4.providers.assay.eth"
+                    ? round?.revealedTargetEns ?? "Revealed on-chain"
                     : "Hidden until staked"}
                 </span>
               </div>
@@ -174,14 +274,16 @@ export function ArenaSection({
               <div className="flex justify-between gap-4 py-2.5">
                 <span className="text-[#8f8f8f]">Bounty pool</span>
                 <span className="text-[#afff9f] font-medium">
-                  {(round?.bountyPoolHbar ?? 42).toFixed(2)} HBAR + x402 royalties
+                  {isLiveMode
+                    ? `${round?.bountyEth ?? "0.00"} ETH + slashed stakes`
+                    : `${(round?.bountyPoolHbar ?? 42).toFixed(2)} HBAR + x402 royalties`}
                 </span>
               </div>
 
               <div className="flex justify-between gap-4 py-2.5">
                 <span className="text-[#8f8f8f]">Auditors entered</span>
                 <span className="text-[#fbfbfb]">
-                  {round?.entries.length ?? 3} bonded
+                  {round?.entries.length ?? 0} bonded
                 </span>
               </div>
             </div>
@@ -263,8 +365,8 @@ export function ArenaSection({
               >
                 <span>
                   {busy === "arena:bond"
-                    ? "Posting 0.005 ETH bond..."
-                    : "Post 0.005 ETH bond & reveal target"}
+                    ? `Posting ${round?.bondEth ?? "0.005"} ETH bond...`
+                    : `Post ${round?.bondEth ?? "0.005"} ETH bond & reveal target`}
                 </span>
                 <ArrowUpRightIcon className="h-4 w-4" />
               </button>
@@ -272,28 +374,30 @@ export function ArenaSection({
 
             {round?.status === "REVEALED" && (
               <>
-                <button
-                  onClick={() =>
-                    onSubmitVerdict({
-                      auditorEns,
-                      verifierTool,
-                      useAssayCli: true,
-                    })
-                  }
-                  disabled={busy !== null}
-                  className="w-full inline-flex h-11 items-center justify-between gap-3 rounded-[7px] bg-[#afff9f] px-4 text-[13px] sm:text-[14px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <span>
-                    {busy === "arena:submit"
-                      ? "Auditing & settling..."
-                      : "Run Assay CLI & settle round"}
-                  </span>
-                  <ArrowUpRightIcon className="h-4 w-4" />
-                </button>
+                {!isLiveMode && (
+                  <button
+                    onClick={() =>
+                      onSubmitVerdict({
+                        auditorEns,
+                        verifierTool,
+                        useAssayCli: true,
+                      })
+                    }
+                    disabled={busy !== null}
+                    className="w-full inline-flex h-11 items-center justify-between gap-3 rounded-[7px] bg-[#afff9f] px-4 text-[13px] sm:text-[14px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <span>
+                      {busy === "arena:submit"
+                        ? "Auditing & settling..."
+                        : "Run Assay CLI & settle round"}
+                    </span>
+                    <ArrowUpRightIcon className="h-4 w-4" />
+                  </button>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <span className="text-[12px] text-[#8f8f8f]">
-                    Or submit BYO verdict:
+                    {isLiveMode ? "Submit on-chain verdict:" : "Or submit BYO verdict:"}
                   </span>
                   <div className="flex flex-wrap gap-1.5">
                     {(["CONSISTENT", "QUANT_DRIFT", "MODEL_SWAP"] as const).map(
@@ -303,10 +407,7 @@ export function ArenaSection({
                           onClick={() =>
                             onSubmitVerdict({
                               auditorEns,
-                              verifierTool:
-                                verifierTool === "assay-prefill-cli"
-                                  ? "byo-custom-agent"
-                                  : verifierTool,
+                              verifierTool,
                               verdict: v,
                               useAssayCli: false,
                             })
@@ -320,6 +421,28 @@ export function ArenaSection({
                     )}
                   </div>
                 </div>
+
+                {isLiveMode && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#2b2b2b] pt-2.5">
+                    <span className="text-[12px] text-[#8f8f8f]">
+                      Governance settle:
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["CONSISTENT", "QUANT_DRIFT", "MODEL_SWAP"] as const).map(
+                        (v) => (
+                          <button
+                            key={`settle-${v}`}
+                            onClick={() => onSettleRound(v)}
+                            disabled={busy !== null}
+                            className="rounded border border-[#afff9f]/40 bg-[#141414] px-2.5 py-1 text-[11px] font-medium text-[#afff9f] hover:bg-[#afff9f] hover:text-[#1a1a1a] transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {busy === "arena:settle" ? "Settling..." : `Settle ${v}`}
+                          </button>
+                        ),
+                      )}
+                    </div>
+                  </div>
+                )}
               </>
             )}
 
@@ -328,13 +451,43 @@ export function ArenaSection({
                 <p className="text-[13px] leading-relaxed text-[#c9c9c9]">
                   {round.settlementNote}
                 </p>
-                <button
-                  onClick={onResetRound}
-                  disabled={busy !== null}
-                  className="w-full h-10 rounded-[7px] border border-[#454545] bg-[#262626] px-4 text-[13px] font-medium text-[#fbfbfb] hover:bg-[#333333] transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {busy === "arena:reset" ? "Resetting..." : "Reset Round #04"}
-                </button>
+                {isLiveMode ? (
+                  <div className="space-y-2">
+                    <button
+                      onClick={onClaimRewards}
+                      disabled={busy !== null}
+                      className="w-full inline-flex h-10 items-center justify-center gap-2 rounded-[7px] bg-[#afff9f] px-4 text-[13px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <span>
+                        {busy === "arena:claim"
+                          ? "Claiming rewards on-chain..."
+                          : "Claim ETH rewards"}
+                      </span>
+                      <ArrowUpRightIcon className="h-4 w-4" />
+                    </button>
+                    {round.claimTxHash && (
+                      <a
+                        href={getExplorerTxUrl(
+                          round.claimTxHash,
+                          state?.runtimeStatus?.evmChainId,
+                        )}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="block text-center font-mono-tech text-[11.5px] text-[#afff9f] hover:underline"
+                      >
+                        Claimed tx {round.claimTxHash.slice(0, 10)}...
+                      </a>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    onClick={onResetRound}
+                    disabled={busy !== null}
+                    className="w-full h-10 rounded-[7px] border border-[#454545] bg-[#262626] px-4 text-[13px] font-medium text-[#fbfbfb] hover:bg-[#333333] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {busy === "arena:reset" ? "Resetting..." : "Reset Round #04"}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -365,38 +518,51 @@ export function ArenaSection({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#262626] text-[#e8e8e8]">
-                  {leaderboard.map((row, idx) => {
-                    const isActor = row.auditorEns === auditorEns.trim();
-                    const toolLabel = TOOL_LABELS[row.toolTag] ?? row.toolTag;
-                    const statusLabel =
-                      STATUS_LABELS[row.lastRoundStatus] ?? row.lastRoundStatus;
-                    return (
-                      <tr
-                        key={row.auditorEns}
-                        className={isActor ? "bg-[#222222]" : "hover:bg-[#191919]"}
+                  {leaderboard.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={6}
+                        className="px-6 py-10 text-center text-[13px] text-[#8f8f8f]"
                       >
-                        <td className="pl-5 pr-3 py-3.5 text-[#8f8f8f]">{idx + 1}</td>
-                        <td className="px-3 py-3.5 text-[#fbfbfb] font-medium max-w-[210px] truncate">
-                          {row.auditorEns}
-                        </td>
-                        <td className="px-3 py-3.5 text-[#c9c9c9]">{toolLabel}</td>
-                        <td className="px-3 py-3.5">
-                          {row.accuracyPct.toFixed(1)}% ({row.accurateVerdicts}/
-                          {row.roundsEntered})
-                        </td>
-                        <td className="px-3 py-3.5 text-[#fbfbfb]">
-                          {row.earnedHbar.toFixed(2)} HBAR
-                        </td>
-                        <td
-                          className={`pl-3 pr-5 py-3.5 text-right font-semibold ${statusTextClass(
-                            row.lastRoundStatus,
-                          )}`}
+                        No settled rounds yet — post a bond on Round #{round?.roundId ?? 1} to appear here.
+                      </td>
+                    </tr>
+                  ) : (
+                    leaderboard.map((row, idx) => {
+                      const isActor = row.auditorEns === auditorEns.trim();
+                      const toolLabel = TOOL_LABELS[row.toolTag] ?? row.toolTag;
+                      const statusLabel =
+                        STATUS_LABELS[row.lastRoundStatus] ?? row.lastRoundStatus;
+                      return (
+                        <tr
+                          key={row.auditorEns}
+                          className={isActor ? "bg-[#222222]" : "hover:bg-[#191919]"}
                         >
-                          {statusLabel}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          <td className="pl-5 pr-3 py-3.5 text-[#8f8f8f]">{idx + 1}</td>
+                          <td className="px-3 py-3.5 text-[#fbfbfb] font-medium max-w-[210px] truncate">
+                            {row.auditorEns}
+                          </td>
+                          <td className="px-3 py-3.5 text-[#c9c9c9]">{toolLabel}</td>
+                          <td className="px-3 py-3.5">
+                            {row.accuracyPct.toFixed(1)}% ({row.accurateVerdicts}/
+                            {row.roundsEntered})
+                          </td>
+                          <td className="px-3 py-3.5 text-[#fbfbfb]">
+                            {isLiveMode
+                              ? `${row.earnedHbar.toFixed(4)} ETH`
+                              : `${row.earnedHbar.toFixed(2)} HBAR`}
+                          </td>
+                          <td
+                            className={`pl-3 pr-5 py-3.5 text-right font-semibold ${statusTextClass(
+                              row.lastRoundStatus,
+                            )}`}
+                          >
+                            {statusLabel}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -404,7 +570,7 @@ export function ArenaSection({
 
           <div className="border-t border-[#2b2b2b] px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
             <span>
-              Wrong verdicts forfeit their 0.005 ETH stake to accurate auditors.
+              Wrong verdicts forfeit their {round?.bondEth ?? "0.005"} ETH stake to accurate auditors.
             </span>
             <span className="text-[#c9c9c9]">AssayArena.sol · Hedera HCS</span>
           </div>

@@ -120,6 +120,12 @@ export interface StateSnapshot {
     claimedModelId: string;
     bondEth: string;
     bountyPoolHbar: number;
+    bountyEth?: string;
+    commitDeadlineSec?: number;
+    liveMode?: boolean;
+    openTxHash?: string;
+    settleTxHash?: string;
+    claimTxHash?: string;
     revealedTargetEns: string | null;
     revealedEndpoint: string | null;
     groundTruthVerdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP" | null;
