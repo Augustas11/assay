@@ -1,0 +1,29 @@
+[project]
+name = "assay-scorer"
+version = "0.1.0"
+description = "Portable 3-tier teacher-forced prefill logprob scorer for Assay"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+  "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+ml = [
+  "torch>=2.4.0",
+  "transformers>=4.45.0",
+]
+dev = [
+  "pytest>=8.3.0",
+]
+
+[project.scripts]
+assay-score = "assay_scorer.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

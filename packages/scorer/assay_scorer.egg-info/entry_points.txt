@@ -1,0 +1,2 @@
+[console_scripts]
+assay-score = assay_scorer.cli:main

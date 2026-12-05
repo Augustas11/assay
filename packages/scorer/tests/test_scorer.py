@@ -1,0 +1,159 @@
+import httpx
+
+from assay_scorer.prefill import PrefillScorer, score_evidence_bundle
+
+CALIBRATION = {
+    "greedy": {
+        "top1RateMin": 0.88,
+        "meanLogprobMin": -0.25,
+        "quantDriftMeanLogprobMin": -1.15,
+        "minTokens": 16,
+    },
+    "sampled": {
+        "top1RateMin": 0.62,
+        "meanLogprobMin": -0.78,
+        "quantDriftMeanLogprobMin": -1.55,
+        "minTokens": 16,
+    },
+}
+
+
+def _make_bundle(mode: str):
+    tokens_g = []
+    tokens_s = []
+    for i in range(20):
+        if mode == "honest":
+            tokens_g.append(
+                {
+                    "position": i,
+                    "token": f"t{i}",
+                    "chosenLogprob": -0.08,
+                    "top1Token": f"t{i}",
+                    "top1Logprob": -0.08,
+                    "top1Match": True,
+                    "margin": 1.4,
+                }
+            )
+            tokens_s.append(
+                {
+                    "position": i,
+                    "token": f"s{i}",
+                    "chosenLogprob": -0.45,
+                    "top1Token": f"s{i}",
+                    "top1Logprob": -0.45,
+                    "top1Match": i % 4 != 3,
+                    "margin": 0.5,
+                }
+            )
+        elif mode == "q4":
+            tokens_g.append(
+                {
+                    "position": i,
+                    "token": f"t{i}",
+                    "chosenLogprob": -0.68,
+                    "top1Token": "alt",
+                    "top1Logprob": -0.15,
+                    "top1Match": i % 2 == 0,
+                    "margin": -0.53,
+                }
+            )
+            tokens_s.append(
+                {
+                    "position": i,
+                    "token": f"s{i}",
+                    "chosenLogprob": -1.02,
+                    "top1Token": "alt",
+                    "top1Logprob": -0.2,
+                    "top1Match": i % 3 == 0,
+                    "margin": -0.82,
+                }
+            )
+        else:
+            tokens_g.append(
+                {
+                    "position": i,
+                    "token": f"t{i}",
+                    "chosenLogprob": -1.85,
+                    "top1Token": "ref",
+                    "top1Logprob": -0.12,
+                    "top1Match": False,
+                    "margin": -1.73,
+                }
+            )
+            tokens_s.append(
+                {
+                    "position": i,
+                    "token": f"s{i}",
+                    "chosenLogprob": -1.95,
+                    "top1Token": "ref",
+                    "top1Logprob": -0.15,
+                    "top1Match": False,
+                    "margin": -1.80,
+                }
+            )
+
+    return {
+        "providerEns": f"{mode}.providers.assay.eth",
+        "claimedModelId": "Qwen/Qwen2.5-1.5B-Instruct",
+        "calibration": CALIBRATION,
+        "samples": [
+            {
+                "samplingClass": "greedy",
+                "prompt": "Explain Merkle proofs.",
+                "response": "Hashes siblings to root.",
+                "capabilityProbePassed": mode != "swap",
+                "tokens": tokens_g,
+            },
+            {
+                "samplingClass": "sampled",
+                "prompt": "Explain CEI.",
+                "response": "Checks effects interactions.",
+                "capabilityProbePassed": mode != "swap",
+                "tokens": tokens_s,
+            },
+        ],
+    }
+
+
+def test_replay_verdicts():
+    honest = score_evidence_bundle(_make_bundle("honest"))
+    q4 = score_evidence_bundle(_make_bundle("q4"))
+    swap = score_evidence_bundle(_make_bundle("swap"))
+
+    assert honest["verdict"] == "CONSISTENT"
+    assert q4["capabilityProbePassed"] is True
+    assert q4["verdict"] == "QUANT_DRIFT"
+    assert swap["verdict"] == "MODEL_SWAP"
+
+
+def test_openai_vllm_backend_parsing():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "logprobs": {
+                            "tokens": ["Hi", "!", " safe", " ok"],
+                            "token_logprobs": [-0.1, -0.05, -0.12, -0.08],
+                            "top_logprobs": [
+                                {"Hi": -0.1, "Hello": -1.2},
+                                {"!": -0.05, ".": -2.0},
+                                {" safe": -0.12, " bad": -1.4},
+                                {" ok": -0.08, " no": -1.6},
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    scorer = PrefillScorer(backend="openai_vllm", vllm_url="http://mock-vllm/v1/completions")
+    with httpx.Client(transport=transport) as client:
+        traces = scorer.score_pair_openai_vllm("Hi!", " safe ok", client=client)
+
+    assert len(traces) == 2
+    assert traces[0]["token"] == " safe"
+    assert traces[0]["top1Match"] is True
+    assert traces[1]["chosenLogprob"] == -0.08
