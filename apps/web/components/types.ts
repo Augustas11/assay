@@ -15,6 +15,17 @@ export interface ReplayResult {
 export interface StateSnapshot {
   auditorEns: string;
   simulateMode: boolean;
+  runtimeStatus?: {
+    mode: "live" | "simulation";
+    evmChainId: number;
+    evmChainName: string;
+    hederaNetwork: "hedera:mainnet" | "hedera:testnet";
+    hederaConnected: boolean;
+    scorecardTopicId: string;
+    pnlTopicId: string;
+    arenaAddress: string | null;
+    escrowGuardAddress: string | null;
+  };
   providers: string[];
   bundles: Record<
     string,
@@ -120,6 +131,7 @@ export interface StateSnapshot {
       verdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP" | null;
       latencyMs: number;
       payoutHbar: number;
+      txHash?: string;
     }>;
   };
   leaderboard: Array<{

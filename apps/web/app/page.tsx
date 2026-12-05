@@ -9,11 +9,18 @@ import { Navbar } from "../components/Navbar";
 import { PurityArena } from "../components/PurityArena";
 import { TelemetryAndViralSection } from "../components/TelemetryAndViralSection";
 import type { ReplayResult, StateSnapshot } from "../components/types";
+import {
+  connectEvmWallet,
+  getConfiguredArenaAddress,
+  sendArenaBondTx,
+} from "../lib/wallet";
 
 export default function AssayConsolePage() {
   const [state, setState] = useState<StateSnapshot | null>(null);
   const [replay, setReplay] = useState<ReplayResult | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [walletAddress, setWalletAddress] = useState<`0x${string}` | null>(null);
+  const [walletError, setWalletError] = useState<string | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -64,16 +71,43 @@ export default function AssayConsolePage() {
     }
   }
 
+  async function handleConnectWallet() {
+    setWalletError(null);
+    try {
+      const addr = await connectEvmWallet(state?.runtimeStatus?.evmChainId);
+      setWalletAddress(addr);
+    } catch (err) {
+      setWalletError(err instanceof Error ? err.message : "Wallet connection failed");
+    }
+  }
+
   async function triggerArenaBond(auditorEns: string, verifierTool: string) {
     setBusy("arena:bond");
+    setWalletError(null);
     try {
+      let txHash: string | undefined;
+      const arenaAddress =
+        getConfiguredArenaAddress() ??
+        (state?.runtimeStatus?.arenaAddress as `0x${string}` | null);
+      if (arenaAddress && walletAddress) {
+        txHash = await sendArenaBondTx({
+          arenaAddress,
+          from: walletAddress,
+          roundId: BigInt(state?.arenaRound.roundId ?? 4),
+          bondEth: state?.arenaRound.bondEth ?? "0.005",
+          chainId: state?.runtimeStatus?.evmChainId,
+        });
+      }
+
       const res = await fetch("/api/arena", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "bond", auditorEns, verifierTool }),
+        body: JSON.stringify({ action: "bond", auditorEns, verifierTool, txHash }),
       });
       const data = await res.json();
       if (data.state) setState(data.state);
+    } catch (err) {
+      setWalletError(err instanceof Error ? err.message : "Bond failed");
     } finally {
       setBusy(null);
     }
@@ -130,6 +164,9 @@ export default function AssayConsolePage() {
       <ArenaSection
         state={state}
         busy={busy}
+        walletAddress={walletAddress}
+        walletError={walletError}
+        onConnectWallet={() => void handleConnectWallet()}
         onPostBond={(auditorEns, verifierTool) =>
           void triggerArenaBond(auditorEns, verifierTool)
         }

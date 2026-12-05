@@ -3,10 +3,14 @@
 import { useState } from "react";
 import { ArrowUpRightIcon } from "./Icons";
 import type { StateSnapshot } from "./types";
+import { getChainConfig, getConfiguredArenaAddress, getExplorerTxUrl } from "../lib/wallet";
 
 interface ArenaSectionProps {
   state: StateSnapshot | null;
   busy: string | null;
+  walletAddress: `0x${string}` | null;
+  walletError: string | null;
+  onConnectWallet: () => void;
   onPostBond: (auditorEns: string, verifierTool: string) => void;
   onSubmitVerdict: (params: {
     auditorEns: string;
@@ -53,6 +57,9 @@ function statusTextClass(status: string) {
 export function ArenaSection({
   state,
   busy,
+  walletAddress,
+  walletError,
+  onConnectWallet,
   onPostBond,
   onSubmitVerdict,
   onResetRound,
@@ -64,6 +71,10 @@ export function ArenaSection({
   const leaderboard = state?.leaderboard ?? [];
   const isRevealedOrSettled = round?.status === "REVEALED" || round?.status === "SETTLED";
   const roundStatus = round?.status ?? "SEALED";
+  const chainCfg = getChainConfig(state?.runtimeStatus?.evmChainId);
+  const liveArenaAddress =
+    getConfiguredArenaAddress() ?? state?.runtimeStatus?.arenaAddress ?? null;
+  const txEntry = round?.entries.find((e) => Boolean(e.txHash));
 
   return (
     <section
@@ -88,21 +99,42 @@ export function ArenaSection({
           <div className="space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="text-[15px] font-semibold text-[#fbfbfb]">
-                  Round #0{round?.roundId ?? 4}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[15px] font-semibold text-[#fbfbfb]">
+                    Round #0{round?.roundId ?? 4}
+                  </span>
+                  <span className="rounded border border-[#333333] bg-[#141414] px-2 py-0.5 font-mono-tech text-[11px] text-[#8f8f8f]">
+                    {liveArenaAddress
+                      ? `${chainCfg.name} · ${liveArenaAddress.slice(0, 6)}...${liveArenaAddress.slice(-4)}`
+                      : "Simulation mode"}
+                  </span>
                 </div>
                 <div className="mt-0.5 text-[13px] text-[#8f8f8f]">
                   One hidden AI endpoint claiming FP16 weights
                 </div>
               </div>
-              <span
-                className={`shrink-0 text-[13px] font-semibold ${statusTextClass(
-                  roundStatus,
-                )}`}
-              >
-                {STATUS_LABELS[roundStatus] ?? roundStatus}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={onConnectWallet}
+                  className="rounded border border-[#333333] bg-[#141414] px-2.5 py-1 text-[11.5px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer"
+                >
+                  {walletAddress
+                    ? `${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`
+                    : `Connect ${chainCfg.name.split(" ")[0]} wallet`}
+                </button>
+                <span
+                  className={`text-[13px] font-semibold ${statusTextClass(
+                    roundStatus,
+                  )}`}
+                >
+                  {STATUS_LABELS[roundStatus] ?? roundStatus}
+                </span>
+              </div>
             </div>
+            {walletError && (
+              <p className="text-[12px] text-rose-400 leading-snug">{walletError}</p>
+            )}
 
             <div className="divide-y divide-[#2b2b2b] border-y border-[#2b2b2b] text-[13px] tabular-nums">
               <div className="flex justify-between gap-4 py-2.5">
@@ -155,9 +187,24 @@ export function ArenaSection({
             </div>
 
             {isRevealedOrSettled && round?.revealedEndpoint && (
-              <div className="rounded-[7px] border border-[#2b2b2b] bg-[#141414] px-3.5 py-2.5">
-                <div className="text-[12px] text-[#8f8f8f]">Unlocked URL</div>
-                <div className="mt-1 font-mono-tech text-[12px] text-[#afff9f] truncate">
+              <div className="rounded-[7px] border border-[#2b2b2b] bg-[#141414] px-3.5 py-2.5 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
+                  <span>Unlocked URL</span>
+                  {txEntry?.txHash && (
+                    <a
+                      href={getExplorerTxUrl(
+                        txEntry.txHash,
+                        state?.runtimeStatus?.evmChainId,
+                      )}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-mono-tech text-[#afff9f] hover:underline"
+                    >
+                      Tx {txEntry.txHash.slice(0, 8)}...{txEntry.txHash.slice(-4)}
+                    </a>
+                  )}
+                </div>
+                <div className="font-mono-tech text-[12px] text-[#afff9f] truncate">
                   {round.revealedEndpoint}
                 </div>
               </div>
