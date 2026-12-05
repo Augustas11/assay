@@ -785,7 +785,15 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     }
   }
 
+  const trustPinned = Boolean(pinnedPubkey || args.expectedSigner);
+  if (!trustPinned) {
+    claims.reasons.push(
+      "No pinned --pubkey or --expected-signer provided (self-consistent only, not trusted)",
+    );
+  }
+
   const verified =
+    trustPinned &&
     shaMatch &&
     claims["audit.signature"] &&
     claims["audit.binding"] &&
@@ -799,6 +807,8 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
       serializeJson({
         ok: true,
         verified,
+        trustPinned,
+        selfConsistentOnly: !trustPinned,
         shaMatch,
         verdict: scorecard.verdict,
         providerEns: scorecard.providerEns,
@@ -818,6 +828,11 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     console.log(`Binding:       ${claims["audit.binding"]}`);
     console.log(`Fresh:         ${claims["audit.fresh"]}`);
     console.log(`Consistent:    ${claims["audit.consistent"]}`);
+    if (!trustPinned) {
+      console.log(
+        "Trust Anchor:  MISSING (--pubkey or --expected-signer required; self-consistent only)",
+      );
+    }
     if (eip712Valid !== null) {
       console.log(`EIP-712 Sig:   ${eip712Valid}`);
     }
@@ -866,6 +881,17 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     process.exit(1);
   }
 
+  if (args.targetsFile && args.apiKey) {
+    const msg =
+      "Global --api-key cannot be combined with --targets to prevent leaking secrets across hosts; specify per-target apiKey inside the targets JSON file";
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exit(1);
+  }
+
   let signingPrivateKeyPem: string | undefined;
   let loadedCache: ReferenceDifferentialCache | undefined;
   let targets: BatchTargetEntry[] | null = null;
@@ -903,7 +929,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             modelId: args.model,
             sellerEndpoint: target.url,
             providerEns: target.ens ?? args.ens,
-            apiKey: target.apiKey ?? args.apiKey,
+            apiKey: target.apiKey,
             referenceEndpoint: activeCache ? undefined : args.referenceUrl,
             referenceModelId: args.referenceModel,
             referenceApiKey: args.referenceApiKey,

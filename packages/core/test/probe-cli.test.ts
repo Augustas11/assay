@@ -190,8 +190,10 @@ describe("Assay standalone CLI", () => {
     try {
       const keypair = generateEd25519Keypair();
       const keyPath = join(workDir, "auditor.pem");
+      const pubkeyPath = join(workDir, "auditor.pub.pem");
       const outPath = join(workDir, "scorecard.json");
       writeFileSync(keyPath, keypair.privateKeyPem, "utf8");
+      writeFileSync(pubkeyPath, keypair.publicKeyPem, "utf8");
 
       await withTestServers(async ({ baseUrl }) => {
         // Honest run (--fail-on-diff -> exit 0)
@@ -213,6 +215,7 @@ describe("Assay standalone CLI", () => {
           verdict: string;
           ed25519PublicKeyPem: string;
           eip712Signature?: string;
+          eip712Signer?: string;
           scorecard: { hcsTopicId: string; hcsSequence: number };
         };
         expect(honestJson.verdict).toBe("SAME");
@@ -221,11 +224,30 @@ describe("Assay standalone CLI", () => {
         expect(honestJson.scorecard.hcsTopicId).toBe("unanchored-local");
         expect(honestJson.scorecard.hcsSequence).toBe(0);
 
-        // Offline verify succeeds
-        const verifyOk = await runCli(["verify", outPath, "--json"]);
+        // Unpinned verify (no --pubkey or --expected-signer) MUST NOT return verified=true (P1-8)
+        const verifyUnpinned = await runCli(["verify", outPath, "--json"]);
+        expect(verifyUnpinned.code).toBe(2);
+        const verifyUnpinnedJson = JSON.parse(verifyUnpinned.stdout) as {
+          verified: boolean;
+          trustPinned: boolean;
+          selfConsistentOnly: boolean;
+        };
+        expect(verifyUnpinnedJson.verified).toBe(false);
+        expect(verifyUnpinnedJson.trustPinned).toBe(false);
+        expect(verifyUnpinnedJson.selfConsistentOnly).toBe(true);
+
+        // Offline verify succeeds when pinned to expected public key
+        const verifyOk = await runCli(["verify", outPath, "--pubkey", pubkeyPath, "--json"]);
         expect(verifyOk.code).toBe(0);
-        const verifyOkJson = JSON.parse(verifyOk.stdout) as { verified: boolean; eip712Valid: boolean };
+        const verifyOkJson = JSON.parse(verifyOk.stdout) as {
+          verified: boolean;
+          trustPinned: boolean;
+          selfConsistentOnly: boolean;
+          eip712Valid: boolean;
+        };
         expect(verifyOkJson.verified).toBe(true);
+        expect(verifyOkJson.trustPinned).toBe(true);
+        expect(verifyOkJson.selfConsistentOnly).toBe(false);
         expect(verifyOkJson.eip712Valid).toBe(true);
 
         // Tamper scorecard contents -> verify fails with exit 2
@@ -236,7 +258,7 @@ describe("Assay standalone CLI", () => {
         tampered.scorecard.overallTop1Rate = 0.12;
         const tamperedPath = join(workDir, "tampered.json");
         writeFileSync(tamperedPath, JSON.stringify(tampered), "utf8");
-        const verifyBad = await runCli(["verify", tamperedPath, "--json"]);
+        const verifyBad = await runCli(["verify", tamperedPath, "--pubkey", pubkeyPath, "--json"]);
         expect(verifyBad.code).toBe(2);
         const verifyBadJson = JSON.parse(verifyBad.stdout) as { verified: boolean };
         expect(verifyBadJson.verified).toBe(false);
@@ -248,7 +270,7 @@ describe("Assay standalone CLI", () => {
         tamperedSha.scorecardSha256 = `0x${"00".repeat(32)}`;
         const tamperedShaPath = join(workDir, "tampered-sha.json");
         writeFileSync(tamperedShaPath, JSON.stringify(tamperedSha), "utf8");
-        const verifyBadSha = await runCli(["verify", tamperedShaPath, "--json"]);
+        const verifyBadSha = await runCli(["verify", tamperedShaPath, "--pubkey", pubkeyPath, "--json"]);
         expect(verifyBadSha.code).toBe(2);
 
         // Cross-binding forgery: mutate providerEns + re-sign Ed25519 only with throwaway key while keeping original EIP-712 blob
@@ -275,6 +297,8 @@ describe("Assay standalone CLI", () => {
           forgedPath,
           "--expected-ens",
           "evil-forged.providers.assay.eth",
+          "--expected-signer",
+          honestJson.eip712Signer!,
           "--json",
         ]);
         expect(verifyForged.code).toBe(2);
@@ -408,6 +432,26 @@ describe("Assay standalone CLI", () => {
         expect(mixedJson.results[0].ok).toBe(true);
         expect(mixedJson.results[1].ok).toBe(true);
         expect(mixedJson.results[2].ok).toBe(false);
+
+        // Reject combining global --api-key with --targets to prevent leaking secrets across hosts (P1-9)
+        const leakedKeyBlocked = await runCli([
+          "--targets",
+          targetsPath,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--api-key",
+          "global-secret-token",
+          "--json",
+        ]);
+        expect(leakedKeyBlocked.code).toBe(1);
+        const leakedErr = JSON.parse(leakedKeyBlocked.stdout) as {
+          ok: boolean;
+          code: string;
+          error: string;
+        };
+        expect(leakedErr.ok).toBe(false);
+        expect(leakedErr.code).toBe("INVALID_ARGS");
+        expect(leakedErr.error).toContain("Global --api-key cannot be combined with --targets");
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });
