@@ -2,11 +2,17 @@ import { createAssayAip3Verifier } from "@assay/core";
 import { NextResponse } from "next/server";
 import { serializeJsonSafe } from "../../../lib/runtime";
 
+export const maxDuration = 60;
+
 interface ProbeLiveBody {
   endpointUrl?: string;
   modelId?: string;
   providerEns?: string;
   apiKey?: string;
+  referenceUrl?: string;
+  referenceModelId?: string;
+  referenceApiKey?: string;
+  referenceMode?: "auto" | "differential" | "prefill";
 }
 
 function isBlockedPrivateIpv4(host: string): boolean {
@@ -50,7 +56,7 @@ function validatePublicHttpsEndpoint(rawUrl: string): URL {
     host.startsWith("fd") ||
     isBlockedPrivateIpv4(host)
   ) {
-    throw new Error("Private, loopback, link-local, or local network hosts are blocked; use the local CLI for LAN sellers");
+    throw new Error("Private, loopback, link-local, or local network hosts are blocked; use the local CLI for LAN hosts");
   }
 
   return parsed;
@@ -74,14 +80,23 @@ export async function POST(req: Request) {
   }
 
   let validated: URL;
+  let validatedReference: URL | undefined;
   try {
     validated = validatePublicHttpsEndpoint(endpointUrl);
+    if (body.referenceUrl?.trim()) {
+      validatedReference = validatePublicHttpsEndpoint(body.referenceUrl.trim());
+    }
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Invalid endpoint URL" },
       { status: 400 },
     );
   }
+
+  const refMode =
+    body.referenceMode === "differential" || body.referenceMode === "prefill"
+      ? body.referenceMode
+      : "auto";
 
   try {
     const verifier = createAssayAip3Verifier();
@@ -90,7 +105,12 @@ export async function POST(req: Request) {
       sellerEndpoint: validated.toString(),
       providerEns: body.providerEns?.trim() || undefined,
       apiKey: body.apiKey?.trim() || undefined,
-      timeoutMs: 12_000,
+      referenceEndpoint: validatedReference?.toString(),
+      referenceModelId: body.referenceModelId?.trim() || undefined,
+      referenceApiKey: body.referenceApiKey?.trim() || undefined,
+      referenceMode: refMode,
+      concurrency: 1,
+      timeoutMs: 25_000,
     });
     return NextResponse.json(serializeJsonSafe({ ok: true, result }));
   } catch (err) {
