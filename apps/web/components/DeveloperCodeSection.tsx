@@ -97,13 +97,23 @@ export function DeveloperCodeSection() {
             </p>
           </div>
 
-          <div className="divide-y divide-[#2b2b2b] border-y border-[#2b2b2b]">
+          <div
+            role="tablist"
+            aria-label="Assay integration examples"
+            className="divide-y divide-[#2b2b2b] border-y border-[#2b2b2b]"
+          >
             {TABS.map((t) => {
               const active = t.id === activeId;
               return (
                 <button
                   key={t.id}
-                  onClick={() => setActiveId(t.id)}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setActiveId(t.id);
+                    setCopied(false);
+                  }}
                   className={`w-full text-left px-3.5 py-3.5 flex items-center justify-between transition-colors cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-[#afff9f] ${
                     active
                       ? "bg-[#262626] text-[#fbfbfb]"
