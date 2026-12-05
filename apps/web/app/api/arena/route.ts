@@ -16,6 +16,7 @@ import {
   saveSealedRoundAtomic,
   serializeJsonSafe,
 } from "../../../lib/runtime";
+import { assertPublicHttpsUrl } from "../../../lib/ssrf";
 
 interface ArenaRequestBody {
   action?: "prepare-open" | "open" | "bond" | "submit" | "settle" | "claim" | "reset";
@@ -47,44 +48,6 @@ function getArenaAddress(): `0x${string}` | null {
   return raw as `0x${string}`;
 }
 
-function isBlockedPrivateIpv4(host: string): boolean {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!match) return false;
-  const octets = match.slice(1).map(Number);
-  if (octets.some((n) => n < 0 || n > 255)) return true;
-  const [a, b] = octets;
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-function validatePublicHttps(rawUrl: string): URL {
-  const parsed = new URL(rawUrl.trim());
-  if (parsed.protocol !== "https:") {
-    throw new Error("Target endpoint URL must use https://");
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (
-    !host ||
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".ts.net") ||
-    host === "::1" ||
-    host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
-    isBlockedPrivateIpv4(host)
-  ) {
-    throw new Error("Private or local network hostnames cannot be used in public rounds");
-  }
-  return parsed;
-}
-
 function assertTxHash(raw?: string): `0x${string}` {
   const tx = raw?.trim();
   if (!tx || !/^0x[0-9a-fA-F]{64}$/.test(tx)) {
@@ -110,7 +73,15 @@ export async function POST(req: Request) {
           { status: 400 },
         );
       }
-      const validated = validatePublicHttps(rawUrl);
+      let validated: URL;
+      try {
+        validated = await assertPublicHttpsUrl(rawUrl);
+      } catch (err) {
+        return NextResponse.json(
+          { error: err instanceof Error ? err.message : "Invalid target endpoint URL" },
+          { status: 400 },
+        );
+      }
       const saltHex = `0x${crypto.randomBytes(32).toString("hex")}` as `0x${string}`;
       const targetCommitment = computeArenaTargetCommitment(
         targetEns,
@@ -137,7 +108,15 @@ export async function POST(req: Request) {
           { status: 400 },
         );
       }
-      const validatedUrl = validatePublicHttps(rawUrl);
+      let validatedUrl: URL;
+      try {
+        validatedUrl = await assertPublicHttpsUrl(rawUrl);
+      } catch (err) {
+        return NextResponse.json(
+          { error: err instanceof Error ? err.message : "Invalid target endpoint URL" },
+          { status: 400 },
+        );
+      }
       const targetCommitment = computeArenaTargetCommitment(
         targetEns,
         validatedUrl.toString(),

@@ -1039,4 +1039,33 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
       },
     );
   });
+
+  it("refuses HTTP 302 redirects without following them (P1-6)", async () => {
+    const verifier = createAssayAip3Verifier();
+    let internalHit = false;
+    await withHttpServer(
+      (_req, res) => {
+        internalHit = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeOpenAiPayload("secret", 1.0, -0.05)));
+      },
+      async (internalUrl) => {
+        await withHttpServer(
+          (_req, res) => {
+            res.writeHead(302, { Location: `${internalUrl}/v1/chat/completions` });
+            res.end();
+          },
+          async (redirectUrl) => {
+            await expect(
+              verifier.runAudit({
+                modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+                sellerEndpoint: redirectUrl,
+              }),
+            ).rejects.toThrow(/Redirects are disallowed/);
+            expect(internalHit).toBe(false);
+          },
+        );
+      },
+    );
+  });
 });

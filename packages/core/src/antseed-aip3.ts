@@ -506,6 +506,40 @@ function parseRetryDelayMs(res: Response, attempt: number): number {
   return Math.min(5_000, 500 * 2 ** attempt);
 }
 
+const MAX_HTTP_RESPONSE_BYTES = 1_048_576;
+
+async function readResponseTextWithCap(
+  res: Response,
+  maxBytes = MAX_HTTP_RESPONSE_BYTES,
+): Promise<string> {
+  if (!res.body) {
+    const txt = await res.text();
+    if (Buffer.byteLength(txt, "utf8") > maxBytes) {
+      throw new Error(`Response body exceeds ${maxBytes} byte cap`);
+    }
+    return txt;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response body exceeds ${maxBytes} byte cap`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+}
+
 async function fetchWithRetry(
   url: string,
   buildInit: () => RequestInit,
@@ -518,10 +552,17 @@ async function fetchWithRetry(
     try {
       res = await fetch(url, {
         ...buildInit(),
+        redirect: "manual",
         signal: AbortSignal.timeout(meta.timeoutMs),
       });
     } catch (err) {
       throw wrapNetworkError(err, meta);
+    }
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(
+        `${meta.label} endpoint (${meta.url}) probe '${meta.probeId}' returned HTTP ${res.status}: Redirects are disallowed for security`,
+      );
     }
     if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
       await res.body?.cancel().catch(() => {});
@@ -614,7 +655,7 @@ async function fetchChatProbe(
     options.requestLogprobs &&
     (res.status === 400 || res.status === 422)
   ) {
-    const errText = await res.text().catch(() => "");
+    const errText = await readResponseTextWithCap(res).catch(() => "");
     const lowerErr = errText.toLowerCase();
     rejectedParamHint =
       lowerErr.includes("seed") && !lowerErr.includes("logprob")
@@ -633,7 +674,7 @@ async function fetchChatProbe(
   }
 
   const contentType = res.headers.get("content-type") ?? "";
-  const rawBody = await res.text().catch(() => "");
+  const rawBody = await readResponseTextWithCap(res);
   if (!res.ok) {
     throw new Error(
       `${options.label} endpoint (${url}) probe '${probe.id}' returned HTTP ${res.status}${rawBody ? `: ${rawBody.slice(0, 160)}` : ""}`,
@@ -791,14 +832,22 @@ async function scoreCompletionPrefillOnReference(
   );
 
   if (!res.ok) {
-    const errBody = await res.text().catch(() => "");
+    const errBody = await readResponseTextWithCap(res).catch(() => "");
     return {
       tokens: null,
       failureReason: `Reference /v1/completions returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`,
     };
   }
 
-  const rawBody = await res.text().catch(() => "");
+  let rawBody: string;
+  try {
+    rawBody = await readResponseTextWithCap(res);
+  } catch (err) {
+    return {
+      tokens: null,
+      failureReason: err instanceof Error ? err.message : "Reference /v1/completions response exceeded cap",
+    };
+  }
   let payload: OpenAiCompletionResponse;
   try {
     payload = JSON.parse(rawBody) as OpenAiCompletionResponse;
