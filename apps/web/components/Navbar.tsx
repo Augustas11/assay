@@ -43,7 +43,18 @@ export function Navbar({ busy, onRunReplay }: NavbarProps) {
       <div className="mx-auto flex h-full max-w-[1400px] items-center justify-between px-4 sm:px-6">
         <div className="flex items-center gap-9">
           <a
-            href="#top"
+            href="/"
+            onClick={(e) => {
+              e.preventDefault();
+              if (window.location.hash) {
+                window.history.replaceState(
+                  null,
+                  "",
+                  window.location.pathname + window.location.search,
+                );
+              }
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
             className="inline-flex items-center leading-none focus:outline-none"
           >
             <AssayLogo />
