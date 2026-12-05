@@ -533,7 +533,9 @@ export function ArenaSection({
                 Auditor leaderboard
               </div>
               <span className="text-[13px] text-[#8f8f8f]">
-                Ranked by verified payouts
+                {isLiveMode
+                  ? "Auditors synced by this site (names unverified)"
+                  : "Sample simulation data (not live payouts)"}
               </span>
             </div>
 

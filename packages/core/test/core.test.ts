@@ -74,6 +74,17 @@ describe("@assay/core", () => {
     );
     expect(card.postText).toContain("QUANT_DRIFT");
     expect(card.postText).toContain("PASS (100% trivia/coding)");
+
+    const simCard = buildViralReceiptCard(
+      quantCheater.scorecard,
+      "https://hashscan.io/testnet/topic/0.0.5004021",
+      { simulated: true },
+    );
+    expect(simCard.headline).toContain("[SIMULATED DEMO FIXTURE]");
+    expect(simCard.postText).toContain("[SIMULATED DEMO FIXTURE");
+    expect(simCard.postText).not.toContain("Proof:");
+    expect(simCard.postText).not.toContain("froze payout");
+    expect(simCard.hcsProofUrl).toBe("");
   });
 
   it("completes full deterministic replay verification in under 5 seconds", async () => {

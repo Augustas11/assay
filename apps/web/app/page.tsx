@@ -391,6 +391,11 @@ export default function AssayConsolePage() {
 
   return (
     <div className="min-h-screen bg-[#1a1a1a] text-[#fbfbfb]">
+      {state && state.runtimeStatus?.mode !== "live" && (
+        <div className="w-full border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-center text-[12px] font-medium text-amber-200">
+          SIMULATION MODE — Showing offline fixture data and simulated x402 / HCS / escrow flows. No live payments or on-chain proofs.
+        </div>
+      )}
       <Navbar busy={busy} onRunReplay={() => void triggerReplay()} />
       <HeroSection
         state={state}

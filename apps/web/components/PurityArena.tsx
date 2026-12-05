@@ -79,6 +79,7 @@ export function PurityArena({
   const viralCard = state?.viralCards[activeProvider];
   const verdict = envelope?.scorecard.verdict ?? "UNVERIFIED";
   const tokens = bundle?.samples[0]?.tokens.slice(0, 18) ?? [];
+  const isSimulated = state?.runtimeStatus?.mode !== "live";
 
   return (
     <>
@@ -132,6 +133,11 @@ export function PurityArena({
             </div>
 
             <div className="border-t border-[#333333] px-5 py-4 space-y-2 text-[13px] tabular-nums">
+              {isSimulated && (
+                <div className="text-[11px] uppercase tracking-wider text-amber-300/90">
+                  Simulated P&amp;L
+                </div>
+              )}
               <div className="flex justify-between text-[#8f8f8f]">
                 <span>Probes paid</span>
                 <span className="text-[#fbfbfb]">{state?.pnlSummary.probeCount ?? 0}</span>
@@ -179,7 +185,9 @@ export function PurityArena({
                   <span className="text-[#fbfbfb]">
                     {envelope
                       ? envelope.scorecard.capabilityProbePassed
-                        ? "Pass (100%)"
+                        ? isSimulated
+                          ? "Fixture pass"
+                          : "Pass (100%)"
                         : "Fail"
                       : "Not probed"}
                   </span>
@@ -193,13 +201,17 @@ export function PurityArena({
                   </span>
                 </div>
                 <div className="flex justify-between py-2.5">
-                  <span className="text-[#8f8f8f]">ENSv2 verdict record</span>
+                  <span className="text-[#8f8f8f]">
+                    {isSimulated ? "Simulated ENSv2 verdict" : "ENSv2 verdict record"}
+                  </span>
                   <span className={verdictTextClass(ensNode?.textRecords["assay.latest.verdict"])}>
                     {ensNode?.textRecords["assay.latest.verdict"] ?? "UNVERIFIED"}
                   </span>
                 </div>
                 <div className="flex justify-between py-2.5">
-                  <span className="text-[#8f8f8f]">AccountBlox escrow</span>
+                  <span className="text-[#8f8f8f]">
+                    {isSimulated ? "Simulated AccountBlox escrow" : "AccountBlox escrow"}
+                  </span>
                   <span
                     className={
                       escrow?.status === "SETTLED"
@@ -254,7 +266,9 @@ export function PurityArena({
               >
                 {busy === `probe:${activeProvider}`
                   ? "Probing..."
-                  : "Run x402 probe (-0.05 HBAR)"}
+                  : isSimulated
+                    ? "Simulate x402 probe (fixture, no payment)"
+                    : "Run x402 probe (-0.05 HBAR)"}
               </button>
               <button
                 onClick={() => onBuyScorecard(activeProvider)}
@@ -263,7 +277,9 @@ export function PurityArena({
               >
                 {busy === `buy:${activeProvider}`
                   ? "Purchasing..."
-                  : "Buy shared card (+0.02 HBAR)"}
+                  : isSimulated
+                    ? "Simulate shared card (fixture)"
+                    : "Buy shared card (+0.02 HBAR)"}
               </button>
             </div>
           </div>
@@ -289,7 +305,7 @@ export function PurityArena({
                     : "text-[#8f8f8f] hover:text-[#c9c9c9]"
                 }`}
               >
-                HCS Stream ({state?.hcsMessages.length ?? 0})
+                {isSimulated ? "Simulated HCS" : "HCS Stream"} ({state?.hcsMessages.length ?? 0})
               </button>
               <button
                 onClick={() => setRightTab("ens")}
@@ -308,6 +324,11 @@ export function PurityArena({
                 {viralCard ? (
                   <>
                     <div className="space-y-3">
+                      {isSimulated && (
+                        <div className="rounded-[6px] border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-200">
+                          Simulated demo fixture — not a live accusation or proof
+                        </div>
+                      )}
                       <div className="font-mono-tech text-xs font-semibold text-[#fbfbfb]">
                         {viralCard.headline}
                       </div>
@@ -324,7 +345,13 @@ export function PurityArena({
                       className="inline-flex h-9 items-center justify-center gap-2 rounded-[7px] border border-[#454545] bg-[#1c1c1c] px-3.5 text-xs font-medium text-[#fbfbfb] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer"
                     >
                       <CopyIcon className="h-3.5 w-3.5" />
-                      <span>{copiedX ? "Copied X post" : "Copy X proof post"}</span>
+                      <span>
+                        {copiedX
+                          ? "Copied"
+                          : isSimulated
+                            ? "Copy simulated demo post"
+                            : "Copy X proof post"}
+                      </span>
                     </button>
                   </>
                 ) : (

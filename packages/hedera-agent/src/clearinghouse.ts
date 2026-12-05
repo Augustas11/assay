@@ -721,6 +721,11 @@ export class AssayClearinghouse {
     escrow: ProviderEscrowView;
     viralCard: ViralReceiptCard;
   }> {
+    if (!this.simulateMode) {
+      throw new Error(
+        "Live x402 settlement requires a verified HTTP 402 payment facilitator; simulated x402 settlement is disabled in live mode",
+      );
+    }
     const bundle = this.bundles[providerEns];
     if (!bundle) {
       throw new Error(`Unknown provider ENS: ${providerEns}`);
@@ -786,8 +791,10 @@ export class AssayClearinghouse {
       this.escrows[providerEns] = evaluateWatchdogAction(currentEscrow, envelope);
     }
 
-    // 6. Generate X viral receipt card
-    const viralCard = buildViralReceiptCard(scorecard, hcsMessage.mirrorNodeUrl);
+    // 6. Generate X viral receipt card (labeled as simulated demo fixture in simulation mode)
+    const viralCard = buildViralReceiptCard(scorecard, hcsMessage.mirrorNodeUrl, {
+      simulated: this.simulateMode,
+    });
     this.viralCards[providerEns] = viralCard;
 
     return {
@@ -806,6 +813,11 @@ export class AssayClearinghouse {
     x402TxId: string;
     pnlSummary: PnLSummary;
   }> {
+    if (!this.simulateMode) {
+      throw new Error(
+        "Live x402 settlement requires a verified HTTP 402 payment facilitator; simulated x402 settlement is disabled in live mode",
+      );
+    }
     let envelope = this.scorecards[providerEns];
     if (!envelope) {
       const res = await this.runMysteryShopperProbe(providerEns);

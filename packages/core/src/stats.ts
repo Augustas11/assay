@@ -176,28 +176,42 @@ export function verifyStapledScorecard(
 export function buildViralReceiptCard(
   scorecard: AssayScorecard,
   hcsProofUrl: string,
+  options: { simulated?: boolean } = {},
 ): ViralReceiptCard {
   const capLabel = scorecard.capabilityProbePassed
     ? "PASS (100% trivia/coding)"
     : "FAIL";
   const top1Pct = (scorecard.overallTop1Rate * 100).toFixed(1);
   const logprobStr = `top1=${top1Pct}%, mean_logprob=${scorecard.overallMeanLogprob.toFixed(3)}`;
+  const isSimulated = Boolean(
+    options.simulated ||
+      scorecard.hcsTopicId === "unanchored-local" ||
+      !hcsProofUrl.trim(),
+  );
 
   if (scorecard.verdict === "CONSISTENT") {
-    const headline = `VERIFIED FULL-PRECISION: ${scorecard.providerEns}`;
-    const postText = [
-      `Assay mystery-shopped ${scorecard.providerEns} (claiming ${scorecard.claimedModelId}) via @hedera x402.`,
-      `Capability probe: ${capLabel}`,
-      `Logprob purity: ${logprobStr} -> CONSISTENT`,
-      `Buyer DAO escrow cleared automatically. Verify: ${hcsProofUrl}`,
-    ].join("\n");
+    const headline = `${isSimulated ? "[SIMULATED DEMO FIXTURE] " : ""}VERIFIED FULL-PRECISION: ${scorecard.providerEns}`;
+    const postText = isSimulated
+      ? [
+          `[SIMULATED DEMO FIXTURE — no live payment, escrow freeze, or on-chain proof]`,
+          `Assay demo fixture for ${scorecard.providerEns} (claiming ${scorecard.claimedModelId}).`,
+          `Capability probe: ${capLabel}`,
+          `Logprob purity: ${logprobStr} -> CONSISTENT`,
+          `Simulated fixture replay only (no live escrow settlement or Hedera proof).`,
+        ].join("\n")
+      : [
+          `Assay mystery-shopped ${scorecard.providerEns} (claiming ${scorecard.claimedModelId}) via @hedera x402.`,
+          `Capability probe: ${capLabel}`,
+          `Logprob purity: ${logprobStr} -> CONSISTENT`,
+          `Buyer DAO escrow cleared automatically. Verify: ${hcsProofUrl}`,
+        ].join("\n");
     return {
       headline,
       providerEns: scorecard.providerEns,
       verdict: scorecard.verdict,
       capabilityProbeStatus: capLabel,
       logprobSummary: logprobStr,
-      hcsProofUrl,
+      hcsProofUrl: isSimulated ? "" : hcsProofUrl,
       postText,
     };
   }
@@ -206,13 +220,21 @@ export function buildViralReceiptCard(
     scorecard.verdict === "QUANT_DRIFT"
       ? "silent 4-bit quantization (Q4_K_M)"
       : "cheaper model swap";
-  const headline = `CAUGHT CHEATING (${scorecard.verdict}): ${scorecard.providerEns}`;
-  const postText = [
-    `Assay mystery-shopped ${scorecard.providerEns} via x402.`,
-    `Standard capability check: ${capLabel} (missed the cheat!)`,
-    `Logprob fingerprint: ${logprobStr} -> ${scorecard.verdict} (${cheatTag})`,
-    `Bloxchain AccountBlox froze payout & locked dispute escrow. Proof: ${hcsProofUrl}`,
-  ].join("\n");
+  const headline = `${isSimulated ? "[SIMULATED DEMO FIXTURE] " : ""}CAUGHT CHEATING (${scorecard.verdict}): ${scorecard.providerEns}`;
+  const postText = isSimulated
+    ? [
+        `[SIMULATED DEMO FIXTURE — no live payment, escrow freeze, or on-chain proof]`,
+        `Assay demo fixture for ${scorecard.providerEns}.`,
+        `Standard capability check: ${capLabel} (missed the cheat!)`,
+        `Logprob fingerprint: ${logprobStr} -> ${scorecard.verdict} (${cheatTag})`,
+        `Simulated fixture replay only (no live payout freeze or Hedera proof).`,
+      ].join("\n")
+    : [
+        `Assay mystery-shopped ${scorecard.providerEns} via x402.`,
+        `Standard capability check: ${capLabel} (missed the cheat!)`,
+        `Logprob fingerprint: ${logprobStr} -> ${scorecard.verdict} (${cheatTag})`,
+        `Bloxchain AccountBlox froze payout & locked dispute escrow. Proof: ${hcsProofUrl}`,
+      ].join("\n");
 
   return {
     headline,
@@ -220,7 +242,7 @@ export function buildViralReceiptCard(
     verdict: scorecard.verdict,
     capabilityProbeStatus: capLabel,
     logprobSummary: logprobStr,
-    hcsProofUrl,
+    hcsProofUrl: isSimulated ? "" : hcsProofUrl,
     postText,
   };
 }
