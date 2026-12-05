@@ -135,4 +135,67 @@ contract AssayArenaTest {
         vm.expectRevert(bytes("Commitment mismatch"));
         arena.settleRound(roundId, 2, "wrong.providers.assay.eth", REVEALED_URL, REVEAL_SALT);
     }
+
+    function test_InsufficientBondReverts() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Insufficient bond"));
+        arena.postBondToEnter{value: 0.001 ether}(roundId);
+    }
+
+    function test_DuplicateBondAndDuplicateSubmissionRevert() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Already bonded"));
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        vm.prank(agentOne);
+        arena.submitVerdict(roundId, 2, keccak256("s1"), "assay-prefill-cli");
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Already submitted"));
+        arena.submitVerdict(roundId, 2, keccak256("s1"), "assay-prefill-cli");
+    }
+
+    function test_SubmissionAfterDeadlineReverts() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        vm.warp(block.timestamp + 1 hours + 1);
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Round closed"));
+        arena.submitVerdict(roundId, 2, keccak256("late"), "assay-prefill-cli");
+    }
+
+    function test_NonGovernanceCannotSettleRound() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Only governance"));
+        arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
+    }
+
+    function test_ZeroWinnersRoutesPoolToGovernanceAndSlashesNonSubmitter() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(rubberstampBot);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        vm.prank(governance);
+        arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
+
+        require(
+            arena.claimableRewards(governance) == 0.1 ether + 0.005 ether,
+            "Governance should reclaim bounty and slashed bond"
+        );
+        (, , uint32 slashedCount, ) = arena.leaderboardStats(rubberstampBot);
+        require(slashedCount == 1, "Non-submitter should be slashed");
+    }
 }
