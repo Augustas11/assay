@@ -7,7 +7,10 @@ import {
   computeTextAgreement,
   createAssayAip3Verifier,
   createDemoEvidenceBundles,
+  DEMO_AUDITOR_EVM_KEY,
+  generateEd25519Keypair,
   scoreEvidenceBundle,
+  verifyScorecardEip712,
 } from "../src/index.js";
 
 function makeOpenAiPayload(
@@ -612,6 +615,254 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             expect(
               res.diagnostics.findings.some((f) => f.includes("2/4") && f.includes("4/4")),
             ).toBe(true);
+          },
+        );
+      },
+    );
+  });
+
+  it("throws descriptive errors on HTTP 200 API error JSON, empty choices, empty content, and HTML 502 instead of signing MODEL_SWAP", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    // 1. HTTP 200 {"error": ...}
+    await withHttpServer(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "quota exceeded", code: "insufficient_quota" } }));
+      },
+      async (url) => {
+        await expect(
+          verifier.runAudit({ modelId: "test/model-7b", sellerEndpoint: url }),
+        ).rejects.toThrow(/API error: quota exceeded/);
+      },
+    );
+
+    // 2. HTTP 200 {"choices": []}
+    await withHttpServer(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "cmpl-empty", model: "test/model-7b", choices: [] }));
+      },
+      async (url) => {
+        await expect(
+          verifier.runAudit({ modelId: "test/model-7b", sellerEndpoint: url }),
+        ).rejects.toThrow(/empty choices array/);
+      },
+    );
+
+    // 3. HTTP 200 empty content & no reasoning
+    await withHttpServer(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cmpl-blank",
+            model: "test/model-7b",
+            choices: [{ index: 0, message: { role: "assistant", content: "" } }],
+          }),
+        );
+      },
+      async (url) => {
+        await expect(
+          verifier.runAudit({ modelId: "test/model-7b", sellerEndpoint: url }),
+        ).rejects.toThrow(/empty completion/);
+      },
+    );
+
+    // 4. HTTP 200 HTML gateway page
+    await withHttpServer(
+      (_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body>502 Bad Gateway</body></html>");
+      },
+      async (url) => {
+        await expect(
+          verifier.runAudit({ modelId: "test/model-7b", sellerEndpoint: url }),
+        ).rejects.toThrow(/non-JSON HTTP 200 \(text\/html\)/);
+      },
+    );
+  });
+
+  it("extracts <think> blocks and message.reasoning symmetrically against reasoning_content references", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+          includeLogprobs: false,
+          model: "deepseek/r1-7b",
+          reasoningContent: "Step by step chain of thought.",
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (refUrl) => {
+        // Target embedding <think>...</think> inside content
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            const payload = makeOpenAiPayload(
+              `<think>Let me analyze carefully.</think>\n${answer}`,
+              1.0,
+              -0.05,
+              { includeLogprobs: false, model: "deepseek/r1-7b" },
+            );
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          },
+          async (thinkTagUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "deepseek/r1-7b",
+              sellerEndpoint: thinkTagUrl,
+              referenceEndpoint: refUrl,
+            });
+            expect(res.diagnostics.referenceAgreementRate).toBe(1);
+            expect(res.diagnostics.targetReasoningTraces).toBe(4);
+            expect(res.diagnostics.reasoningParity).toBe("MATCH");
+            expect(res.scorecard.verdict).toBe("CONSISTENT");
+          },
+        );
+
+        // Target using OpenRouter/Ollama `message.reasoning`
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                id: "chatcmpl-reason-field",
+                object: "chat.completion",
+                model: "deepseek/r1-7b",
+                choices: [
+                  {
+                    index: 0,
+                    message: {
+                      role: "assistant",
+                      content: answer,
+                      reasoning: "OpenRouter style reasoning trace.",
+                    },
+                  },
+                ],
+              }),
+            );
+          },
+          async (reasoningFieldUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "deepseek/r1-7b",
+              sellerEndpoint: reasoningFieldUrl,
+              referenceEndpoint: refUrl,
+            });
+            expect(res.diagnostics.targetReasoningTraces).toBe(4);
+            expect(res.diagnostics.reasoningParity).toBe("MATCH");
+            expect(res.scorecard.verdict).toBe("CONSISTENT");
+          },
+        );
+      },
+    );
+  });
+
+  it("includes endpoint label and probe ID on timeout and prefill 404 failures, reuses referenceCache, and supports persistent keys + EIP-712", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    // Timeout clarity on Seller probe
+    await withHttpServer(
+      () => {
+        // Deliberately never respond
+      },
+      async (slowUrl) => {
+        await expect(
+          verifier.runAudit({
+            modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+            sellerEndpoint: slowUrl,
+            timeoutMs: 120,
+            maxRetries: 0,
+          }),
+        ).rejects.toThrow(/Seller endpoint .* timed out after 120ms on probe 'arith-gcd'/);
+      },
+    );
+
+    // Forced prefill failure finding + referenceCache reuse + persistent Ed25519 + EIP-712 + unanchored HCS
+    let refChatCalls = 0;
+    await withHttpServer(
+      (req, res, rawBody) => {
+        if (req.url?.endsWith("/v1/completions")) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "not implemented" }));
+          return;
+        }
+        refChatCalls += 1;
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "Qwen/Qwen2.5-1.5B-Instruct",
+            }),
+          ),
+        );
+      },
+      async (chatOnlyRefUrl) => {
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify(
+                makeOpenAiPayload(answer, 1.0, -0.05, {
+                  includeLogprobs: false,
+                  model: "Qwen/Qwen2.5-1.5B-Instruct",
+                }),
+              ),
+            );
+          },
+          async (targetUrl) => {
+            const forcedPrefill = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+              sellerEndpoint: targetUrl,
+              referenceEndpoint: chatOnlyRefUrl,
+              referenceMode: "prefill",
+            });
+            expect(forcedPrefill.verdict).toBe("UNDETERMINED");
+            expect(forcedPrefill.diagnostics.findings.some((f) => f.includes("HTTP 404"))).toBe(true);
+            expect(forcedPrefill.scorecard.hcsTopicId).toBe("unanchored-local");
+            expect(forcedPrefill.scorecard.hcsSequence).toBe(0);
+
+            const keypair = generateEd25519Keypair();
+            const firstRun = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+              sellerEndpoint: targetUrl,
+              referenceEndpoint: chatOnlyRefUrl,
+              signingPrivateKeyPem: keypair.privateKeyPem,
+              eip712PrivateKey: DEMO_AUDITOR_EVM_KEY,
+            });
+            expect(firstRun.ed25519PublicKeyPem).toBe(keypair.publicKeyPem);
+            expect(firstRun.eip712Attestation).toBeDefined();
+            expect(
+              await verifyScorecardEip712(
+                firstRun.eip712Attestation!,
+                firstRun.eip712Signature!,
+                firstRun.eip712Signer!,
+              ),
+            ).toBe(true);
+            expect(firstRun.referenceCache?.probes).toHaveLength(4);
+            const callsBeforeCacheReuse = refChatCalls;
+
+            const cachedRun = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+              sellerEndpoint: targetUrl,
+              referenceCache: firstRun.referenceCache,
+              signingPrivateKeyPem: keypair.privateKeyPem,
+            });
+            expect(refChatCalls).toBe(callsBeforeCacheReuse);
+            expect(cachedRun.verdict).toBe("SAME");
+            expect(cachedRun.ed25519PublicKeyPem).toBe(keypair.publicKeyPem);
           },
         );
       },

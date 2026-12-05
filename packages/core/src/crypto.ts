@@ -1,5 +1,5 @@
 import canonicalizeLib from "canonicalize";
-import { createHash, generateKeyPairSync, sign, verify } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
 import {
   encodePacked,
   keccak256,
@@ -33,6 +33,13 @@ export function generateEd25519Keypair(): {
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
   });
   return { publicKeyPem: publicKey, privateKeyPem: privateKey };
+}
+
+/** Derive SPKI public key PEM from a PKCS#8 Ed25519 private key PEM. */
+export function deriveEd25519PublicKeyPem(privateKeyPem: string): string {
+  return createPublicKey(privateKeyPem)
+    .export({ type: "spki", format: "pem" })
+    .toString();
 }
 
 export function signScorecardEd25519(
