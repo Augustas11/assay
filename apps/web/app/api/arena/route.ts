@@ -1,28 +1,24 @@
 import {
   computeArenaTargetCommitment,
   verifyArenaBondReceipt,
+  verifyArenaClaimReceipt,
+  verifyArenaRoundOpenedReceipt,
+  verifyArenaSettledReceipt,
+  verifyArenaVerdictReceipt,
 } from "@assay/bloxchain-guard";
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import {
   loadClearinghouse,
   persistClearinghouse,
+  saveSealedRoundAtomic,
   serializeJsonSafe,
 } from "../../../lib/runtime";
 
 interface ArenaRequestBody {
-  action?:
-    | "prepare-open"
-    | "open"
-    | "bond"
-    | "submit"
-    | "prepare-settle"
-    | "settle"
-    | "claim"
-    | "reset";
+  action?: "prepare-open" | "open" | "bond" | "submit" | "settle" | "claim" | "reset";
   roundId?: number;
   auditorEns?: string;
-  auditorAddress?: string;
   verifierTool?: string;
   verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
   groundTruthVerdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
@@ -35,6 +31,12 @@ interface ArenaRequestBody {
   bountyEth?: string;
   saltHex?: string;
 }
+
+const CODE_TO_VERDICT = {
+  1: "CONSISTENT",
+  2: "QUANT_DRIFT",
+  3: "MODEL_SWAP",
+} as const;
 
 function getArenaAddress(): `0x${string}` | null {
   const raw = process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim();
@@ -81,11 +83,20 @@ function validatePublicHttps(rawUrl: string): URL {
   return parsed;
 }
 
+function assertTxHash(raw?: string): `0x${string}` {
+  const tx = raw?.trim();
+  if (!tx || !/^0x[0-9a-fA-F]{64}$/.test(tx)) {
+    throw new Error("Valid 32-byte on-chain transaction hash required");
+  }
+  return tx as `0x${string}`;
+}
+
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as ArenaRequestBody;
     const ch = await loadClearinghouse();
     const arenaAddress = getArenaAddress();
+    const isLive = Boolean(arenaAddress && ch.liveArenaMode);
     const rpcUrl = process.env.BASE_RPC_URL?.trim() || "https://mainnet.base.org";
 
     if (body.action === "prepare-open") {
@@ -114,33 +125,74 @@ export async function POST(req: Request) {
     }
 
     if (body.action === "open") {
-      const roundId = Number(body.roundId ?? (ch.getState().arenaRound.roundId + (ch.getState().arenaRound.status === "SETTLED" ? 1 : 0)));
       const targetEns = body.targetEns?.trim() ?? "";
-      const endpointUrl = body.endpointUrl?.trim() ?? "";
+      const rawUrl = body.endpointUrl?.trim() ?? "";
       const claimedModelId = body.claimedModelId?.trim() ?? "";
       const saltHex = body.saltHex?.trim() as `0x${string}` | undefined;
-      if (!targetEns || !endpointUrl || !claimedModelId || !saltHex || !/^0x[0-9a-fA-F]{64}$/.test(saltHex)) {
+      if (!targetEns || !rawUrl || !claimedModelId || !saltHex || !/^0x[0-9a-fA-F]{64}$/.test(saltHex)) {
         return NextResponse.json(
-          { error: "roundId, targetEns, endpointUrl, claimedModelId, and 32-byte saltHex are required" },
+          { error: "targetEns, endpointUrl, claimedModelId, and 32-byte saltHex are required" },
           { status: 400 },
         );
       }
+      const validatedUrl = validatePublicHttps(rawUrl);
       const targetCommitment = computeArenaTargetCommitment(
         targetEns,
-        endpointUrl,
+        validatedUrl.toString(),
         saltHex,
       );
-      const arenaRound = ch.openLiveRound({
+
+      let roundId = Number(
+        body.roundId ??
+          ch.getState().arenaRound.roundId +
+            (ch.getState().arenaRound.status === "SETTLED" ? 1 : 0),
+      );
+      let openTxHash = body.txHash?.trim() || undefined;
+
+      if (isLive && arenaAddress) {
+        const txHash = assertTxHash(body.txHash);
+        openTxHash = txHash;
+        const opened = await verifyArenaRoundOpenedReceipt({
+          rpcUrl,
+          arenaAddress,
+          txHash,
+          requireGovernanceSender: true,
+        });
+        if (!opened.verified || !opened.roundId) {
+          return NextResponse.json(
+            { error: opened.reason ?? "RoundOpened transaction could not be verified on-chain" },
+            { status: 400 },
+          );
+        }
+        if (opened.targetCommitment?.toLowerCase() !== targetCommitment.toLowerCase()) {
+          return NextResponse.json(
+            { error: "Sealed commitment does not match on-chain RoundOpened event" },
+            { status: 400 },
+          );
+        }
+        roundId = Number(opened.roundId);
+      }
+
+      const preimage = {
         roundId: Math.max(1, roundId),
         targetEns,
-        endpointUrl,
+        endpointUrl: validatedUrl.toString(),
         saltHex,
         targetCommitment,
         claimedModelId,
         bondEth: body.bondEth?.trim() || "0.005",
         bountyEth: body.bountyEth?.trim() || "0.01",
-        openTxHash: body.txHash?.trim() || undefined,
-      });
+        openTxHash,
+      };
+      const stored = await saveSealedRoundAtomic(preimage);
+      if (!stored) {
+        return NextResponse.json(
+          { error: `Sealed preimage for Round #${preimage.roundId} already exists` },
+          { status: 409 },
+        );
+      }
+
+      const arenaRound = ch.openLiveRound(preimage);
       await persistClearinghouse(ch);
       return NextResponse.json(
         serializeJsonSafe({ result: { arenaRound }, state: ch.getState() }),
@@ -148,35 +200,28 @@ export async function POST(req: Request) {
     }
 
     if (body.action === "bond") {
-      const txHash = body.txHash?.trim();
-      if (arenaAddress && ch.liveArenaMode) {
-        if (!txHash || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
-          return NextResponse.json(
-            { error: "Valid on-chain BondPosted transaction hash required in live mode" },
-            { status: 400 },
-          );
-        }
+      let txHash = body.txHash?.trim() || undefined;
+      let canonicalAuditor = body.auditorEns;
+      if (isLive && arenaAddress) {
+        const verifiedTx = assertTxHash(body.txHash);
+        txHash = verifiedTx;
         const activeRoundId = BigInt(ch.getState().arenaRound.roundId);
-        const expectedAuditor =
-          body.auditorAddress && /^0x[0-9a-fA-F]{40}$/.test(body.auditorAddress)
-            ? (body.auditorAddress as `0x${string}`)
-            : undefined;
         const verified = await verifyArenaBondReceipt({
           rpcUrl,
           arenaAddress,
-          txHash: txHash as `0x${string}`,
+          txHash: verifiedTx,
           roundId: activeRoundId,
-          expectedAuditor,
         });
-        if (!verified.verified) {
+        if (!verified.verified || !verified.auditor) {
           return NextResponse.json(
             { error: verified.reason ?? "Bond transaction could not be verified on-chain" },
             { status: 400 },
           );
         }
+        canonicalAuditor = verified.auditor.toLowerCase();
       }
       const result = await ch.postArenaBond(
-        body.auditorEns,
+        canonicalAuditor,
         body.verifierTool,
         txHash,
       );
@@ -187,12 +232,42 @@ export async function POST(req: Request) {
     }
 
     if (body.action === "submit") {
+      let auditorEns = body.auditorEns;
+      let verifierTool = body.verifierTool;
+      let verdict = body.verdict;
+      let txHash = body.txHash?.trim() || undefined;
+
+      if (isLive && arenaAddress) {
+        const verifiedTx = assertTxHash(body.txHash);
+        txHash = verifiedTx;
+        const activeRoundId = BigInt(ch.getState().arenaRound.roundId);
+        const verified = await verifyArenaVerdictReceipt({
+          rpcUrl,
+          arenaAddress,
+          txHash: verifiedTx,
+          roundId: activeRoundId,
+        });
+        if (!verified.verified || !verified.auditor || !verified.verdict) {
+          return NextResponse.json(
+            { error: verified.reason ?? "VerdictSubmitted transaction could not be verified" },
+            { status: 400 },
+          );
+        }
+        const mapped = CODE_TO_VERDICT[verified.verdict as 1 | 2 | 3];
+        if (!mapped) {
+          return NextResponse.json({ error: "Invalid on-chain verdict code" }, { status: 400 });
+        }
+        auditorEns = verified.auditor.toLowerCase();
+        verifierTool = verified.toolTag || verifierTool;
+        verdict = mapped;
+      }
+
       const result = await ch.submitArenaVerdict({
-        auditorEns: body.auditorEns,
-        verifierTool: body.verifierTool,
-        verdict: body.verdict,
-        useAssayCli: body.useAssayCli,
-        txHash: body.txHash,
+        auditorEns,
+        verifierTool,
+        verdict,
+        useAssayCli: isLive ? false : body.useAssayCli,
+        txHash,
       });
       await persistClearinghouse(ch);
       return NextResponse.json(
@@ -200,27 +275,35 @@ export async function POST(req: Request) {
       );
     }
 
-    if (body.action === "prepare-settle") {
-      const roundId = Number(body.roundId ?? ch.getState().arenaRound.roundId);
-      const preimage = ch.getSealedRoundPreimage(roundId);
-      if (!preimage) {
-        return NextResponse.json(
-          { error: `No sealed preimage stored for Round #${roundId}` },
-          { status: 404 },
-        );
-      }
-      return NextResponse.json(
-        serializeJsonSafe({
-          roundId: preimage.roundId,
-          revealedTargetEns: preimage.targetEns,
-          revealedEndpoint: preimage.endpointUrl,
-          revealSalt: preimage.saltHex,
-        }),
-      );
-    }
-
     if (body.action === "settle") {
-      const groundTruth = body.groundTruthVerdict ?? body.verdict;
+      let groundTruth = body.groundTruthVerdict ?? body.verdict;
+      let roundId = body.roundId;
+      let txHash = body.txHash?.trim() || undefined;
+
+      if (isLive && arenaAddress) {
+        const verifiedTx = assertTxHash(body.txHash);
+        txHash = verifiedTx;
+        const activeRoundId = BigInt(body.roundId ?? ch.getState().arenaRound.roundId);
+        const verified = await verifyArenaSettledReceipt({
+          rpcUrl,
+          arenaAddress,
+          txHash: verifiedTx,
+          roundId: activeRoundId,
+        });
+        if (!verified.verified || !verified.groundTruthVerdict) {
+          return NextResponse.json(
+            { error: verified.reason ?? "RoundSettled transaction could not be verified" },
+            { status: 400 },
+          );
+        }
+        const mapped = CODE_TO_VERDICT[verified.groundTruthVerdict as 1 | 2 | 3];
+        if (!mapped) {
+          return NextResponse.json({ error: "Invalid on-chain settlement verdict" }, { status: 400 });
+        }
+        groundTruth = mapped;
+        roundId = Number(activeRoundId);
+      }
+
       if (!groundTruth) {
         return NextResponse.json(
           { error: "groundTruthVerdict is required to settle round" },
@@ -228,9 +311,9 @@ export async function POST(req: Request) {
         );
       }
       const result = await ch.settleLiveArenaRound({
-        roundId: body.roundId,
+        roundId,
         groundTruthVerdict: groundTruth,
-        txHash: body.txHash,
+        txHash,
       });
       await persistClearinghouse(ch);
       return NextResponse.json(
@@ -239,13 +322,21 @@ export async function POST(req: Request) {
     }
 
     if (body.action === "claim") {
-      if (!body.txHash?.trim()) {
-        return NextResponse.json(
-          { error: "txHash is required to record claimRewards" },
-          { status: 400 },
-        );
+      const txHash = assertTxHash(body.txHash);
+      if (isLive && arenaAddress) {
+        const verified = await verifyArenaClaimReceipt({
+          rpcUrl,
+          arenaAddress,
+          txHash,
+        });
+        if (!verified.verified) {
+          return NextResponse.json(
+            { error: verified.reason ?? "RewardsClaimed transaction could not be verified" },
+            { status: 400 },
+          );
+        }
       }
-      const arenaRound = ch.recordClaimTx(body.txHash);
+      const arenaRound = ch.recordClaimTx(txHash);
       await persistClearinghouse(ch);
       return NextResponse.json(
         serializeJsonSafe({ result: { arenaRound }, state: ch.getState() }),
@@ -269,7 +360,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         error:
-          "Valid action required: prepare-open | open | bond | submit | prepare-settle | settle | claim | reset",
+          "Valid action required: prepare-open | open | bond | submit | settle | claim | reset",
       },
       { status: 400 },
     );

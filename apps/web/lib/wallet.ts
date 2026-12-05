@@ -336,6 +336,21 @@ export async function sendArenaSettleRoundTx(params: {
   })) as string;
 }
 
+/** Sign a challenge message via EIP-191 `personal_sign` to prove wallet ownership for bonded target reveal. */
+export async function signArenaRevealMessage(
+  from: `0x${string}`,
+  message: string,
+): Promise<`0x${string}`> {
+  const provider = getEthereumProvider();
+  if (!provider) throw new Error("Browser wallet disconnected");
+  const bytes = new TextEncoder().encode(message);
+  const msgHex = `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  return (await provider.request({
+    method: "personal_sign",
+    params: [msgHex, from],
+  })) as `0x${string}`;
+}
+
 /** Broadcast `AssayArena.claimRewards()` on-chain and return txHash. */
 export async function sendArenaClaimRewardsTx(params: {
   arenaAddress: `0x${string}`;

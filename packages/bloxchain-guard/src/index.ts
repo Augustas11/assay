@@ -9,8 +9,10 @@ import {
   encodePacked,
   formatEther,
   http,
+  isAddress,
   keccak256,
   parseAbi,
+  verifyMessage,
 } from "viem";
 
 /**
@@ -212,6 +214,20 @@ export async function isAuditorBondedOnChain(params: {
     args: [params.roundId, params.auditor],
   })) as readonly [boolean, ...unknown[]];
   return Boolean(sub?.[0]);
+}
+
+/** Verify an EIP-191 personal_sign signature for Arena reveal authentication. */
+export async function verifyEip191RevealSignature(params: {
+  address: string;
+  message: string;
+  signature: `0x${string}`;
+}): Promise<boolean> {
+  if (!isAddress(params.address)) return false;
+  return verifyMessage({
+    address: params.address,
+    message: params.message,
+    signature: params.signature,
+  });
 }
 
 /** Verify an on-chain `BondPosted` log in a confirmed EVM transaction receipt before recording bond entry. */

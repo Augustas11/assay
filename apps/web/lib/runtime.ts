@@ -1,12 +1,14 @@
 import {
   AssayClearinghouse,
   type AssayClearinghouseSnapshot,
+  type SealedRoundPreimage,
 } from "@assay/hedera-agent";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 const globalKey = "__assay_clearinghouse__" as const;
-const hydratedKey = "__assay_clearinghouse_hydrated__" as const;
+const sealedMemKey = "__assay_sealed_mem__" as const;
+const nonceMemKey = "__assay_nonce_mem__" as const;
 const KV_STATE_KEY = "assay:state:v1";
 
 function kvConfig(): { url: string; token: string } | null {
@@ -16,30 +18,55 @@ function kvConfig(): { url: string; token: string } | null {
   return { url, token };
 }
 
-async function readSnapshotFromKv(): Promise<Partial<AssayClearinghouseSnapshot> | null> {
-  const kv = kvConfig();
-  if (!kv) return null;
-  const res = await fetch(`${kv.url}/get/${encodeURIComponent(KV_STATE_KEY)}`, {
-    headers: { Authorization: `Bearer ${kv.token}` },
-    cache: "no-store",
-  });
-  if (!res.ok) return null;
-  const body = (await res.json()) as { result?: string | null };
-  if (!body.result) return null;
-  return JSON.parse(body.result) as Partial<AssayClearinghouseSnapshot>;
+function isValidArenaAddr(): boolean {
+  const raw = process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim();
+  return Boolean(
+    raw &&
+      /^0x[0-9a-fA-F]{40}$/.test(raw) &&
+      raw !== "0x0000000000000000000000000000000000000000",
+  );
 }
 
-async function writeSnapshotToKv(serialized: string): Promise<void> {
+export function isLivePersistenceRequired(): boolean {
+  return process.env.ASSAY_SIMULATE_X402 === "0" && isValidArenaAddr();
+}
+
+async function kvCommand(cmd: unknown[]): Promise<unknown> {
   const kv = kvConfig();
-  if (!kv) return;
-  await fetch(`${kv.url}/set/${encodeURIComponent(KV_STATE_KEY)}`, {
+  if (!kv) {
+    throw new Error("KV_REST_API_URL / KV_REST_API_TOKEN missing");
+  }
+  const res = await fetch(kv.url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${kv.token}`,
       "Content-Type": "application/json",
     },
-    body: serialized,
+    body: JSON.stringify(cmd),
+    cache: "no-store",
   });
+  if (!res.ok) {
+    throw new Error(`KV REST HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as { result?: unknown; error?: string };
+  if (body.error) {
+    throw new Error(`KV error: ${body.error}`);
+  }
+  return body.result ?? null;
+}
+
+async function readSnapshotFromKv(): Promise<Partial<AssayClearinghouseSnapshot> | null> {
+  const kv = kvConfig();
+  if (!kv) return null;
+  const raw = await kvCommand(["GET", KV_STATE_KEY]);
+  if (typeof raw !== "string" || !raw) return null;
+  return JSON.parse(raw) as Partial<AssayClearinghouseSnapshot>;
+}
+
+async function writeSnapshotToKv(serialized: string): Promise<void> {
+  const kv = kvConfig();
+  if (!kv) return;
+  await kvCommand(["SET", KV_STATE_KEY, serialized]);
 }
 
 async function readSnapshotFromFile(): Promise<Partial<AssayClearinghouseSnapshot> | null> {
@@ -60,6 +87,18 @@ async function writeSnapshotToFile(serialized: string): Promise<void> {
   await writeFile(filePath, serialized, "utf8");
 }
 
+function getMemSealedMap(): Map<number, SealedRoundPreimage> {
+  const g = globalThis as unknown as Record<string, Map<number, SealedRoundPreimage> | undefined>;
+  if (!g[sealedMemKey]) g[sealedMemKey] = new Map();
+  return g[sealedMemKey]!;
+}
+
+function getMemNonceMap(): Map<string, number> {
+  const g = globalThis as unknown as Record<string, Map<string, number> | undefined>;
+  if (!g[nonceMemKey]) g[nonceMemKey] = new Map();
+  return g[nonceMemKey]!;
+}
+
 export function getClearinghouse(): AssayClearinghouse {
   const g = globalThis as unknown as Record<string, AssayClearinghouse | undefined>;
   if (!g[globalKey]) {
@@ -74,33 +113,101 @@ export function getClearinghouse(): AssayClearinghouse {
   return g[globalKey]!;
 }
 
-/** Load the clearinghouse and hydrate from Vercel KV REST or ASSAY_STATE_FILE on cold start. */
+/** Re-hydrate state on every request from KV/file so concurrent serverless lambdas stay consistent; fail closed in live mode. */
 export async function loadClearinghouse(): Promise<AssayClearinghouse> {
   const ch = getClearinghouse();
-  const g = globalThis as unknown as Record<string, boolean | undefined>;
-  if (g[hydratedKey]) return ch;
-  g[hydratedKey] = true;
+  const liveReq = isLivePersistenceRequired();
+  const kv = kvConfig();
+
+  if (liveReq && !kv) {
+    throw new Error("KV persistence (KV_REST_API_URL / KV_REST_API_TOKEN) is required in live mode");
+  }
 
   try {
-    const snap = (await readSnapshotFromKv()) ?? (await readSnapshotFromFile());
+    const snap = kv ? await readSnapshotFromKv() : await readSnapshotFromFile();
     if (snap) {
       ch.hydrateSnapshot(snap);
     }
-  } catch {
-    // Keep cold-start resilience when KV is empty or unreachable
+  } catch (err) {
+    if (liveReq) {
+      throw new Error(
+        `Unable to load live state from KV: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
   return ch;
 }
 
-/** Persist mutated clearinghouse state to Vercel KV REST or ASSAY_STATE_FILE when configured. */
+/** Persist mutated clearinghouse state to KV/file; fail closed in live mode if persistence fails. */
 export async function persistClearinghouse(ch: AssayClearinghouse): Promise<void> {
-  if (!kvConfig() && !process.env.ASSAY_STATE_FILE?.trim()) return;
+  const liveReq = isLivePersistenceRequired();
+  const kv = kvConfig();
+  if (liveReq && !kv) {
+    throw new Error("KV persistence is required in live mode");
+  }
+  if (!kv && !process.env.ASSAY_STATE_FILE?.trim()) return;
+
   const serialized = JSON.stringify(serializeJsonSafe(ch.exportSnapshot()));
   try {
     await Promise.all([writeSnapshotToKv(serialized), writeSnapshotToFile(serialized)]);
-  } catch {
-    // Non-fatal persistence best effort
+  } catch (err) {
+    if (liveReq) {
+      throw new Error(
+        `Failed to persist live state to KV: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
+}
+
+/** Atomically store sealed round preimage using SET NX so an active round salt can never be overwritten. */
+export async function saveSealedRoundAtomic(preimage: SealedRoundPreimage): Promise<boolean> {
+  const kv = kvConfig();
+  if (kv) {
+    const res = await kvCommand([
+      "SET",
+      `assay:sealed:${preimage.roundId}`,
+      JSON.stringify(preimage),
+      "NX",
+    ]);
+    return res === "OK";
+  }
+  if (isLivePersistenceRequired()) {
+    throw new Error("KV persistence is required for sealed rounds in live mode");
+  }
+  const map = getMemSealedMap();
+  if (map.has(preimage.roundId)) return false;
+  map.set(preimage.roundId, preimage);
+  return true;
+}
+
+export async function loadSealedRound(roundId: number): Promise<SealedRoundPreimage | null> {
+  const kv = kvConfig();
+  if (kv) {
+    const raw = await kvCommand(["GET", `assay:sealed:${roundId}`]);
+    if (typeof raw !== "string" || !raw) return null;
+    return JSON.parse(raw) as SealedRoundPreimage;
+  }
+  return getMemSealedMap().get(roundId) ?? null;
+}
+
+/** Single-use EIP-191 reveal nonce check with 5-minute TTL. */
+export async function consumeRevealNonce(nonce: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9_-]{8,64}$/.test(nonce)) {
+    return false;
+  }
+  const kv = kvConfig();
+  if (kv) {
+    const res = await kvCommand(["SET", `assay:nonce:${nonce}`, "1", "EX", 300, "NX"]);
+    return res === "OK";
+  }
+  const now = Date.now();
+  const map = getMemNonceMap();
+  for (const [k, exp] of map.entries()) {
+    if (exp <= now) map.delete(k);
+  }
+  if (map.has(nonce)) return false;
+  map.set(nonce, now + 300_000);
+  return true;
 }
 
 export function serializeJsonSafe<T>(value: T): unknown {

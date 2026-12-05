@@ -10,6 +10,7 @@ interface ArenaSectionProps {
   busy: string | null;
   walletAddress: `0x${string}` | null;
   walletError: string | null;
+  personalReveal: { roundId: number; targetEns: string; endpointUrl: string } | null;
   onConnectWallet: () => void;
   onOpenRound: (params: {
     targetEns: string;
@@ -19,13 +20,17 @@ interface ArenaSectionProps {
     bountyEth: string;
   }) => void;
   onPostBond: (auditorEns: string, verifierTool: string) => void;
+  onRevealTarget: () => void;
   onSubmitVerdict: (params: {
     auditorEns: string;
     verifierTool: string;
     verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
     useAssayCli: boolean;
   }) => void;
-  onSettleRound: (verdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP") => void;
+  onSettleRound: (
+    verdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP",
+    settleTxHash?: string,
+  ) => void;
   onClaimRewards: () => void;
   onResetRound: () => void;
 }
@@ -68,9 +73,11 @@ export function ArenaSection({
   busy,
   walletAddress,
   walletError,
+  personalReveal,
   onConnectWallet,
   onOpenRound,
   onPostBond,
+  onRevealTarget,
   onSubmitVerdict,
   onSettleRound,
   onClaimRewards,
@@ -84,11 +91,21 @@ export function ArenaSection({
   const [newModelId, setNewModelId] = useState("zai-org/glm-5.3-flash-uncensored");
   const [newBondEth, setNewBondEth] = useState("0.005");
   const [newBountyEth, setNewBountyEth] = useState("0.01");
+  const [settleTxInput, setSettleTxInput] = useState("");
 
   const round = state?.arenaRound;
   const leaderboard = state?.leaderboard ?? [];
   const isLiveMode = Boolean(round?.liveMode);
-  const isRevealedOrSettled = round?.status === "REVEALED" || round?.status === "SETTLED";
+  const hasPersonalReveal =
+    personalReveal !== null && personalReveal.roundId === (round?.roundId ?? 1);
+  const effectiveEns = hasPersonalReveal
+    ? personalReveal.targetEns
+    : round?.revealedTargetEns ?? null;
+  const effectiveUrl = hasPersonalReveal
+    ? personalReveal.endpointUrl
+    : round?.revealedEndpoint ?? null;
+  const isRevealedOrSettled =
+    round?.status === "REVEALED" || round?.status === "SETTLED" || hasPersonalReveal;
   const roundStatus = round?.status ?? "SEALED";
   const chainCfg = getChainConfig(state?.runtimeStatus?.evmChainId);
   const liveArenaAddress =
@@ -250,12 +267,10 @@ export function ArenaSection({
                 <span className="text-[#8f8f8f]">Endpoint</span>
                 <span
                   className={`truncate ${
-                    isRevealedOrSettled ? "text-[#afff9f] font-medium" : "text-[#8f8f8f]"
+                    effectiveEns ? "text-[#afff9f] font-medium" : "text-[#8f8f8f]"
                   }`}
                 >
-                  {isRevealedOrSettled
-                    ? round?.revealedTargetEns ?? "Revealed on-chain"
-                    : "Hidden until staked"}
+                  {effectiveEns ?? "Hidden until staked"}
                 </span>
               </div>
 
@@ -288,7 +303,7 @@ export function ArenaSection({
               </div>
             </div>
 
-            {isRevealedOrSettled && round?.revealedEndpoint && (
+            {effectiveUrl && (
               <div className="rounded-[7px] border border-[#2b2b2b] bg-[#141414] px-3.5 py-2.5 space-y-1">
                 <div className="flex items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
                   <span>Unlocked URL</span>
@@ -307,7 +322,7 @@ export function ArenaSection({
                   )}
                 </div>
                 <div className="font-mono-tech text-[12px] text-[#afff9f] truncate">
-                  {round.revealedEndpoint}
+                  {effectiveUrl}
                 </div>
               </div>
             )}
@@ -358,21 +373,35 @@ export function ArenaSection({
           {/* Interactive Round Action Footer */}
           <div className="space-y-3 pt-2">
             {round?.status === "SEALED" && (
-              <button
-                onClick={() => onPostBond(auditorEns, verifierTool)}
-                disabled={busy !== null}
-                className="w-full inline-flex h-11 items-center justify-between gap-3 rounded-[7px] bg-[#afff9f] px-4 text-[13px] sm:text-[14px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <span>
-                  {busy === "arena:bond"
-                    ? `Posting ${round?.bondEth ?? "0.005"} ETH bond...`
-                    : `Post ${round?.bondEth ?? "0.005"} ETH bond & reveal target`}
-                </span>
-                <ArrowUpRightIcon className="h-4 w-4" />
-              </button>
+              <>
+                <button
+                  onClick={() => onPostBond(auditorEns, verifierTool)}
+                  disabled={busy !== null}
+                  className="w-full inline-flex h-11 items-center justify-between gap-3 rounded-[7px] bg-[#afff9f] px-4 text-[13px] sm:text-[14px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <span>
+                    {busy === "arena:bond"
+                      ? `Posting ${round?.bondEth ?? "0.005"} ETH bond...`
+                      : `Post ${round?.bondEth ?? "0.005"} ETH bond & reveal target`}
+                  </span>
+                  <ArrowUpRightIcon className="h-4 w-4" />
+                </button>
+                {isLiveMode && (
+                  <button
+                    type="button"
+                    onClick={onRevealTarget}
+                    disabled={busy !== null}
+                    className="w-full h-9 rounded-[7px] border border-[#333333] bg-[#141414] px-3 text-[12px] font-medium text-[#c9c9c9] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {busy === "arena:reveal"
+                      ? "Signing EIP-191 reveal..."
+                      : "Already bonded? Sign to unlock endpoint"}
+                  </button>
+                )}
+              </>
             )}
 
-            {round?.status === "REVEALED" && (
+            {(isRevealedOrSettled && round?.status !== "SETTLED") && (
               <>
                 {!isLiveMode && (
                   <button
@@ -423,23 +452,26 @@ export function ArenaSection({
                 </div>
 
                 {isLiveMode && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#2b2b2b] pt-2.5">
-                    <span className="text-[12px] text-[#8f8f8f]">
-                      Governance settle:
-                    </span>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(["CONSISTENT", "QUANT_DRIFT", "MODEL_SWAP"] as const).map(
-                        (v) => (
-                          <button
-                            key={`settle-${v}`}
-                            onClick={() => onSettleRound(v)}
-                            disabled={busy !== null}
-                            className="rounded border border-[#afff9f]/40 bg-[#141414] px-2.5 py-1 text-[11px] font-medium text-[#afff9f] hover:bg-[#afff9f] hover:text-[#1a1a1a] transition-colors cursor-pointer disabled:opacity-50"
-                          >
-                            {busy === "arena:settle" ? "Settling..." : `Settle ${v}`}
-                          </button>
-                        ),
-                      )}
+                  <div className="space-y-2 border-t border-[#2b2b2b] pt-2.5">
+                    <div className="text-[11.5px] text-[#8f8f8f]">
+                      Operator settles on-chain from CLI holding reveal salt, then syncs receipt:
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={settleTxInput}
+                        onChange={(e) => setSettleTxInput(e.target.value)}
+                        placeholder="0x... confirmed RoundSettled txHash"
+                        className="flex-1 h-8 rounded border border-[#333333] bg-[#141414] px-2.5 font-mono-tech text-[11.5px] text-[#fbfbfb] focus:border-[#afff9f] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => onSettleRound("QUANT_DRIFT", settleTxInput)}
+                        disabled={busy !== null || !settleTxInput.trim()}
+                        className="rounded border border-[#afff9f]/40 bg-[#141414] px-3 h-8 text-[11px] font-medium text-[#afff9f] hover:bg-[#afff9f] hover:text-[#1a1a1a] transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {busy === "arena:settle" ? "Syncing..." : "Sync settle"}
+                      </button>
                     </div>
                   </div>
                 )}

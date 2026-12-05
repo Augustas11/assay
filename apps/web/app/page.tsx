@@ -15,9 +15,9 @@ import {
   sendArenaBondTx,
   sendArenaClaimRewardsTx,
   sendArenaOpenRoundTx,
-  sendArenaSettleRoundTx,
   sendArenaVerdictTx,
   sha256BrowserHex,
+  signArenaRevealMessage,
   waitForWalletTxConfirmation,
 } from "../lib/wallet";
 
@@ -33,6 +33,11 @@ export default function AssayConsolePage() {
   const [busy, setBusy] = useState<string | null>(null);
   const [walletAddress, setWalletAddress] = useState<`0x${string}` | null>(null);
   const [walletError, setWalletError] = useState<string | null>(null);
+  const [personalReveal, setPersonalReveal] = useState<{
+    roundId: number;
+    targetEns: string;
+    endpointUrl: string;
+  } | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -204,7 +209,6 @@ export default function AssayConsolePage() {
         body: JSON.stringify({
           action: "bond",
           auditorEns,
-          auditorAddress: signer ?? undefined,
           verifierTool,
           txHash,
         }),
@@ -214,6 +218,45 @@ export default function AssayConsolePage() {
       if (data.state) setState(data.state);
     } catch (err) {
       setWalletError(err instanceof Error ? err.message : "Bond failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerArenaReveal() {
+    setBusy("arena:reveal");
+    setWalletError(null);
+    try {
+      const roundId = state?.arenaRound.roundId ?? 1;
+      const chainId = state?.runtimeStatus?.evmChainId ?? 8453;
+      const arenaAddress = resolveArenaAddress();
+      const signer = walletAddress ?? (await connectEvmWallet(chainId));
+      if (!walletAddress) setWalletAddress(signer);
+      const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const expiry = Math.floor(Date.now() / 1000) + 240;
+      const message = `assay-reveal:${chainId}:${arenaAddress ?? "sim"}:${roundId}:${signer.toLowerCase()}:${nonce}:${expiry}`;
+      const signature = await signArenaRevealMessage(signer, message);
+
+      const res = await fetch("/api/arena/reveal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ roundId, address: signer, nonce, expiry, signature }),
+      });
+      const data = (await res.json()) as {
+        targetEns?: string;
+        endpointUrl?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.endpointUrl || !data.targetEns) {
+        throw new Error(data.error ?? "Failed to unlock sealed endpoint");
+      }
+      setPersonalReveal({
+        roundId,
+        targetEns: data.targetEns,
+        endpointUrl: data.endpointUrl,
+      });
+    } catch (err) {
+      setWalletError(err instanceof Error ? err.message : "Reveal failed");
     } finally {
       setBusy(null);
     }
@@ -264,51 +307,13 @@ export default function AssayConsolePage() {
     }
   }
 
-  async function triggerArenaSettle(groundTruthVerdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP") {
+  async function triggerArenaSettle(
+    groundTruthVerdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP",
+    txHashOverride?: string,
+  ) {
     setBusy("arena:settle");
     setWalletError(null);
     try {
-      let txHash: string | undefined;
-      const arenaAddress = resolveArenaAddress();
-      if (arenaAddress) {
-        const prepRes = await fetch("/api/arena", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "prepare-settle",
-            roundId: state?.arenaRound.roundId,
-          }),
-        });
-        const prepData = (await prepRes.json()) as {
-          roundId?: number;
-          revealedTargetEns?: string;
-          revealedEndpoint?: string;
-          revealSalt?: `0x${string}`;
-          error?: string;
-        };
-        if (
-          !prepRes.ok ||
-          !prepData.revealedTargetEns ||
-          !prepData.revealedEndpoint ||
-          !prepData.revealSalt
-        ) {
-          throw new Error(prepData.error ?? "Missing sealed preimage to settle round");
-        }
-        const signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
-        if (!walletAddress) setWalletAddress(signer);
-        txHash = await sendArenaSettleRoundTx({
-          arenaAddress,
-          from: signer,
-          roundId: BigInt(prepData.roundId ?? state?.arenaRound.roundId ?? 1),
-          groundTruthVerdictCode: VERDICT_CODE_MAP[groundTruthVerdict],
-          revealedTargetEns: prepData.revealedTargetEns,
-          revealedEndpoint: prepData.revealedEndpoint,
-          revealSalt: prepData.revealSalt,
-          chainId: state?.runtimeStatus?.evmChainId,
-        });
-        await waitForWalletTxConfirmation(txHash);
-      }
-
       const res = await fetch("/api/arena", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -316,7 +321,7 @@ export default function AssayConsolePage() {
           action: "settle",
           roundId: state?.arenaRound.roundId,
           groundTruthVerdict,
-          txHash,
+          txHash: txHashOverride?.trim() || undefined,
         }),
       });
       const data = (await res.json()) as { state?: StateSnapshot; error?: string };
@@ -398,13 +403,15 @@ export default function AssayConsolePage() {
         busy={busy}
         walletAddress={walletAddress}
         walletError={walletError}
+        personalReveal={personalReveal}
         onConnectWallet={() => void handleConnectWallet()}
         onOpenRound={(params) => void triggerArenaOpenRound(params)}
         onPostBond={(auditorEns, verifierTool) =>
           void triggerArenaBond(auditorEns, verifierTool)
         }
+        onRevealTarget={() => void triggerArenaReveal()}
         onSubmitVerdict={(params) => void triggerArenaSubmit(params)}
-        onSettleRound={(verdict) => void triggerArenaSettle(verdict)}
+        onSettleRound={(verdict, settleTxHash) => void triggerArenaSettle(verdict, settleTxHash)}
         onClaimRewards={() => void triggerArenaClaim()}
         onResetRound={() => void triggerArenaReset()}
       />
