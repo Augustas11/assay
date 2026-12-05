@@ -22,25 +22,14 @@ Assay turns compute verification into a **self-sustaining Agentic Market**:
 
 ## Architecture
 
-```
-  Sepolia ENSv2                        Hedera Testnet (x402 + HCS)
-  [assay.eth subnames] ──discover──▶   [Assay Bonded Arena & Mystery-Shopper]
-         ▲                                    │  ▲
-         │ ROLE_SET_TEXT                      │  │ HTTP 402 (probe pay / scorecard sales)
-         │ (verdict + HCS pointer)            ▼  │
-         │                             [Competing Verifier Agents (Assay CLI or BYO)]
-         │                                    │
-         │                             [Portable Prefill Scorer]
-         │                              (PyTorch / vLLM / 31ms Replay)
-         │                                    │
-         └──────────────┬─────────────────────┘
-                        ▼
-           [Hedera HCS Scorecards, Bonds & P&L Topics]
-                        │
-                        │ Watchdog / EIP-712 Attestation
-                        ▼
-     [Sepolia AssayArena.sol & Bloxchain AccountBlox + AssayEscrowGuard.sol]
-       (Bond-to-reveal + slashing; 1s timelock review-before-settle freeze)
+```mermaid
+flowchart TD
+  ENS["Sepolia ENSv2 (assay.eth subnames)"] -->|"Resolve endpoint & claimed SHA-256"| ARENA["Bonded Arena & x402 Clearinghouse"]
+  ARENA -->|"HTTP 402 probe pay / scorecard sales"| AGENTS["Competing Verifier Agents (Assay CLI or BYO)"]
+  AGENTS -->|"Prefill logprob pass (PyTorch / vLLM / 31ms Replay)"| PROOF["RFC 8785 JCS + Ed25519 + EIP-712 Receipt"]
+  PROOF -->|"Publish immutable topics"| HCS["Hedera HCS (Scorecard, Arena & P&L)"]
+  PROOF -->|"ROLE_SET_TEXT (ENSIP-25 / ENSIP-26)"| ENS
+  HCS -->|"Watchdog freeze or 1s timelock release"| GUARD["AssayArena.sol & AccountBlox Escrow Guard"]
 ```
 
 ---
@@ -65,7 +54,10 @@ pnpm run secret:scan    # Secret and internal path guard
 pnpm run dev            # Launch Assay Bonded Arena & Clearinghouse Console
 ```
 
-## Partner Integrations (ETHGlobal Agentic Markets)
-- **Hedera (`AI Agents That Pay: x402 on Hedera` + `Most Profitable Agent`):** Two-sided `@x402/hedera` HBAR/HTS loop via Blocky402 + immutable HCS Scorecard, Arena Bond/Settle, and P&L topics (`packages/hedera-agent`).
-- **ENS (`Best Integration of AI Agents with ENSv2`):** Sepolia ENSv2 `PermissionedRegistry` + `PermissionedResolver` + `ENSIP-25` (`AssayAgentRegistry`) + `ENSIP-26` + `ROLE_SET_TEXT` subnames under `assay.eth` (`packages/ens-fleet`).
-- **ParticleCS / Bloxchain Protocol (`Best Governed Agentic App`):** Sepolia `AccountBlox` (`1s` timelock floor) governing `AssayEscrowGuard.sol` and `AssayArena.sol` (`packages/bloxchain-guard`, `packages/contracts`).
+## Partner Code Map (ETHGlobal Agentic Markets)
+
+| Partner & Prize Track | Code Directory | What Was Built |
+| :--- | :--- | :--- |
+| **Hedera** (`AI Agents That Pay: x402` · `Most Profitable Agent`) | [`packages/hedera-agent`](packages/hedera-agent) | Two-sided `@x402/hedera` HBAR/HTS loop via Blocky402 (`-0.05` probe / `+0.02` resale) + immutable HCS Scorecard, Arena, and P&L topics |
+| **ENS** (`Best Integration of AI Agents with ENSv2`) | [`packages/ens-fleet`](packages/ens-fleet) | Sepolia ENSv2 `PermissionedRegistry` + `PermissionedResolver` + `ENSIP-25` (`AssayAgentRegistry`) + `ENSIP-26` + `ROLE_SET_TEXT` subnames under `assay.eth` |
+| **ParticleCS / Bloxchain** (`Best Governed Agentic App`) | [`packages/bloxchain-guard`](packages/bloxchain-guard), [`packages/contracts`](packages/contracts) | Sepolia `AccountBlox` (`1s` timelock floor) governing `AssayEscrowGuard.sol` and `AssayArena.sol` dispute freezes & slashing |
