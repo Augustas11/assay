@@ -1,0 +1,306 @@
+import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { DEMO_AUDITOR_EVM_KEY, generateEd25519Keypair } from "../src/index.js";
+
+const CLI_PATH = resolve(import.meta.dirname, "../dist/probe-cli.js");
+
+function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    execFile(CLI_PATH, args, { encoding: "utf8" }, (error, stdout, stderr) => {
+      const code =
+        typeof (error as { code?: number } | null)?.code === "number"
+          ? (error as { code: number }).code
+          : 0;
+      resolveRun({ code, stdout, stderr });
+    });
+  });
+}
+
+function answerForPrompt(prompt: string, mode: "honest" | "swapped" = "honest"): string {
+  if (mode === "swapped") {
+    if (prompt.includes("gcd(84, 30)")) return "Around twelve probably.";
+    if (prompt.includes("binary search")) return "Linear scan time complexity.";
+    if (prompt.includes("13 << 2")) return "Bitshift gives 99.";
+    return "Dynamic open addressing replaces buckets entirely.";
+  }
+  if (prompt.includes("gcd(84, 30)")) return "The integer result is 6.";
+  if (prompt.includes("binary search")) return "Binary search runs in O(log n) time.";
+  if (prompt.includes("13 << 2")) return "13 << 2 equals 52 in decimal.";
+  return "Each hash bucket stores a linked list of colliding entries appended to that chain.";
+}
+
+async function withTestServers(
+  fn: (urls: {
+    baseUrl: string;
+    getRefCalls: () => number;
+    resetRefCalls: () => void;
+  }) => Promise<void>,
+) {
+  let refCalls = 0;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const urlPath = req.url ?? "";
+      const bodyRaw = Buffer.concat(chunks).toString("utf8");
+      const body = bodyRaw ? (JSON.parse(bodyRaw) as { messages?: Array<{ content?: string }> }) : {};
+      const prompt = body.messages?.[0]?.content ?? "";
+
+      if (urlPath.startsWith("/ref")) {
+        if (urlPath.endsWith("/v1/completions")) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "completions unsupported" }));
+          return;
+        }
+        refCalls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cmpl-ref",
+            object: "chat.completion",
+            model: "Qwen/Qwen2.5-1.5B-Instruct",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: answerForPrompt(prompt, "honest") },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (urlPath.startsWith("/swap")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "cmpl-swap",
+            object: "chat.completion",
+            model: "tiny-swap-0.5b",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: answerForPrompt(prompt, "swapped") },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "cmpl-honest",
+          object: "chat.completion",
+          model: "Qwen/Qwen2.5-1.5B-Instruct",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: answerForPrompt(prompt, "honest") },
+            },
+          ],
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await fn({
+      baseUrl: `http://127.0.0.1:${port}`,
+      getRefCalls: () => refCalls,
+      resetRefCalls: () => {
+        refCalls = 0;
+      },
+    });
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+}
+
+describe("Assay standalone CLI", () => {
+  it("exposes an executable shebang binary with --version and --help", async () => {
+    const mode = statSync(CLI_PATH).mode;
+    expect(mode & 0o111).toBeGreaterThan(0);
+
+    const ver = await runCli(["--version"]);
+    expect(ver.code).toBe(0);
+    expect(ver.stdout.trim()).toBe("0.1.0");
+
+    const help = await runCli(["--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("assay verify <scorecard.json>");
+  });
+
+  it("rejects unknown or malformed flags strictly and honors the --json error contract", async () => {
+    const unknown = await runCli([
+      "--url=http://127.0.0.1:9999/v1",
+      "--model=Qwen/Qwen2.5-1.5B-Instruct",
+      "--ref-url=http://127.0.0.1:9999/v1",
+      "--json",
+    ]);
+    expect(unknown.code).toBe(1);
+    const parsedErr = JSON.parse(unknown.stdout) as { ok: boolean; code: string; error: string };
+    expect(parsedErr.ok).toBe(false);
+    expect(parsedErr.code).toBe("INVALID_ARGS");
+    expect(parsedErr.error).toContain("--ref-url");
+
+    const badConc = await runCli([
+      "--url",
+      "http://127.0.0.1:9999/v1",
+      "--model",
+      "m",
+      "--concurrency",
+      "0",
+    ]);
+    expect(badConc.code).toBe(1);
+    expect(badConc.stderr).toContain("--concurrency");
+    expect(badConc.stdout).toBe("");
+  });
+
+  it("supports --flag=value, --fail-on-diff exit codes, --out, verify subcommand, --signing-key, and --eip712-key", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "assay-cli-test-"));
+    try {
+      const keypair = generateEd25519Keypair();
+      const keyPath = join(workDir, "auditor.pem");
+      const outPath = join(workDir, "scorecard.json");
+      writeFileSync(keyPath, keypair.privateKeyPem, "utf8");
+
+      await withTestServers(async ({ baseUrl }) => {
+        // Honest run (--fail-on-diff -> exit 0)
+        const honest = await runCli([
+          `--url=${baseUrl}/honest/v1`,
+          "--model=Qwen/Qwen2.5-1.5B-Instruct",
+          `--reference-url=${baseUrl}/ref/v1`,
+          "--signing-key",
+          keyPath,
+          "--eip712-key",
+          DEMO_AUDITOR_EVM_KEY,
+          "--out",
+          outPath,
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(honest.code).toBe(0);
+        const honestJson = JSON.parse(honest.stdout) as {
+          verdict: string;
+          ed25519PublicKeyPem: string;
+          eip712Signature?: string;
+          scorecard: { hcsTopicId: string; hcsSequence: number };
+        };
+        expect(honestJson.verdict).toBe("SAME");
+        expect(honestJson.ed25519PublicKeyPem).toBe(keypair.publicKeyPem);
+        expect(honestJson.eip712Signature).toMatch(/^0x/);
+        expect(honestJson.scorecard.hcsTopicId).toBe("unanchored-local");
+        expect(honestJson.scorecard.hcsSequence).toBe(0);
+
+        // Offline verify succeeds
+        const verifyOk = await runCli(["verify", outPath, "--json"]);
+        expect(verifyOk.code).toBe(0);
+        const verifyOkJson = JSON.parse(verifyOk.stdout) as { verified: boolean; eip712Valid: boolean };
+        expect(verifyOkJson.verified).toBe(true);
+        expect(verifyOkJson.eip712Valid).toBe(true);
+
+        // Tamper saved file -> verify fails with exit 2
+        const tampered = JSON.parse(readFileSync(outPath, "utf8")) as {
+          scorecard: { overallTop1Rate: number };
+        };
+        tampered.scorecard.overallTop1Rate = 0.12;
+        const tamperedPath = join(workDir, "tampered.json");
+        writeFileSync(tamperedPath, JSON.stringify(tampered), "utf8");
+        const verifyBad = await runCli(["verify", tamperedPath, "--json"]);
+        expect(verifyBad.code).toBe(2);
+        const verifyBadJson = JSON.parse(verifyBad.stdout) as { verified: boolean };
+        expect(verifyBadJson.verified).toBe(false);
+
+        // Swapped seller (--fail-on-diff -> exit 2)
+        const swap = await runCli([
+          "--url",
+          `${baseUrl}/swap/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(swap.code).toBe(2);
+        const swapJson = JSON.parse(swap.stdout) as { verdict: string };
+        expect(swapJson.verdict).toBe("DIFF");
+
+        // Unanchored seller (--fail-on-diff -> exit 3)
+        const undet = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(undet.code).toBe(3);
+      });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caches reference calibration across runs and batches --targets with zero duplicate reference calls", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "assay-cli-batch-"));
+    try {
+      const refCachePath = join(workDir, "ref-cache.json");
+      const targetsPath = join(workDir, "targets.txt");
+
+      await withTestServers(async ({ baseUrl, getRefCalls, resetRefCalls }) => {
+        writeFileSync(
+          targetsPath,
+          [`${baseUrl}/s1/v1`, `${baseUrl}/s2/v1`, `${baseUrl}/swap/v1`].join("\n"),
+          "utf8",
+        );
+
+        const first = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--save-reference",
+          refCachePath,
+          "--json",
+        ]);
+        expect(first.code).toBe(0);
+        expect(getRefCalls()).toBe(8);
+
+        resetRefCalls();
+        const batch = await runCli([
+          "--targets",
+          targetsPath,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-cache",
+          refCachePath,
+          "--fail-on-diff",
+          "--json",
+        ]);
+        // Contains /swap target -> exit 2, and 0 new reference HTTP calls made!
+        expect(batch.code).toBe(2);
+        expect(getRefCalls()).toBe(0);
+        const batchJson = JSON.parse(batch.stdout) as {
+          ok: boolean;
+          results: Array<{ verdict: string }>;
+        };
+        expect(batchJson.ok).toBe(true);
+        expect(batchJson.results.map((r) => r.verdict)).toEqual(["SAME", "SAME", "DIFF"]);
+      });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+});
