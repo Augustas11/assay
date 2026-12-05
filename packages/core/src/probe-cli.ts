@@ -5,18 +5,32 @@ interface CliArgs {
   model?: string;
   ens: string;
   apiKey?: string;
+  referenceUrl?: string;
+  referenceModel?: string;
+  referenceApiKey?: string;
+  referenceMode: "auto" | "differential" | "prefill";
+  concurrency: number;
   timeoutMs: number;
   json: boolean;
   help: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
+  const envRefMode = process.env.ASSAY_REFERENCE_MODE;
   const args: CliArgs = {
     url: process.env.ASSAY_TARGET_URL,
     model: process.env.ASSAY_TARGET_MODEL,
     ens: "live-seller.providers.assay.eth",
     apiKey: process.env.ASSAY_TARGET_API_KEY,
-    timeoutMs: 15_000,
+    referenceUrl: process.env.ASSAY_REFERENCE_URL,
+    referenceModel: process.env.ASSAY_REFERENCE_MODEL,
+    referenceApiKey: process.env.ASSAY_REFERENCE_API_KEY,
+    referenceMode:
+      envRefMode === "differential" || envRefMode === "prefill"
+        ? envRefMode
+        : "auto",
+    concurrency: 1,
+    timeoutMs: 30_000,
     json: false,
     help: false,
   };
@@ -35,6 +49,22 @@ function parseArgs(argv: string[]): CliArgs {
       args.ens = argv[++i];
     } else if (flag === "--api-key" && argv[i + 1]) {
       args.apiKey = argv[++i];
+    } else if (flag === "--reference-url" && argv[i + 1]) {
+      args.referenceUrl = argv[++i];
+    } else if (flag === "--reference-model" && argv[i + 1]) {
+      args.referenceModel = argv[++i];
+    } else if (flag === "--reference-api-key" && argv[i + 1]) {
+      args.referenceApiKey = argv[++i];
+    } else if (flag === "--reference-mode" && argv[i + 1]) {
+      const val = argv[++i];
+      if (val === "auto" || val === "differential" || val === "prefill") {
+        args.referenceMode = val;
+      }
+    } else if (flag === "--concurrency" && argv[i + 1]) {
+      const parsed = Number(argv[++i]);
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        args.concurrency = Math.floor(parsed);
+      }
     } else if (flag === "--timeout-ms" && argv[i + 1]) {
       const parsed = Number(argv[++i]);
       if (Number.isFinite(parsed) && parsed > 0) {
@@ -51,13 +81,18 @@ function printUsage(): void {
       "Usage: pnpm run probe -- --url <seller-url> --model <claimed-model> [options]",
       "",
       "Options:",
-      "  --url <url>          AntSeed or OpenAI-compatible base or /v1/chat/completions URL (or ASSAY_TARGET_URL)",
-      "  --model <id>         Claimed model artifact ID (or ASSAY_TARGET_MODEL)",
-      "  --ens <name>         Provider ENS identifier (default: live-seller.providers.assay.eth)",
-      "  --api-key <key>      Optional Bearer API key (or ASSAY_TARGET_API_KEY)",
-      "  --timeout-ms <ms>    Per-probe timeout in milliseconds (default: 15000)",
-      "  --json               Emit raw JSON output",
-      "  -h, --help           Show this help message",
+      "  --url <url>                   Target OpenAI-compatible base or /v1/chat/completions URL (or ASSAY_TARGET_URL)",
+      "  --model <id>                  Claimed model artifact ID (or ASSAY_TARGET_MODEL)",
+      "  --reference-url <url>         Trusted reference endpoint for prefill logprobs or differential agreement (or ASSAY_REFERENCE_URL)",
+      "  --reference-model <id>        Model ID on reference endpoint if different (or ASSAY_REFERENCE_MODEL)",
+      "  --reference-api-key <key>     Optional Bearer API key for reference endpoint (or ASSAY_REFERENCE_API_KEY)",
+      "  --reference-mode <mode>       auto | differential | prefill (default: auto)",
+      "  --concurrency <n>             Max concurrent probe requests per endpoint (default: 1)",
+      "  --ens <name>                  Provider ENS identifier (default: live-seller.providers.assay.eth)",
+      "  --api-key <key>               Optional Bearer API key for target seller (or ASSAY_TARGET_API_KEY)",
+      "  --timeout-ms <ms>             Per-probe timeout in milliseconds (default: 30000)",
+      "  --json                        Emit raw JSON output",
+      "  -h, --help                    Show this help message",
     ].join("\n"),
   );
 }
@@ -81,6 +116,11 @@ async function main(): Promise<void> {
     sellerEndpoint: args.url,
     providerEns: args.ens,
     apiKey: args.apiKey,
+    referenceEndpoint: args.referenceUrl,
+    referenceModelId: args.referenceModel,
+    referenceApiKey: args.referenceApiKey,
+    referenceMode: args.referenceMode,
+    concurrency: args.concurrency,
     timeoutMs: args.timeoutMs,
   });
 
@@ -89,19 +129,47 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log("=== ASSAY LIVE ANTSEED / AIP-3 PROBE ===");
-  console.log(`Target:            ${args.url}`);
-  console.log(`Model:             ${args.model}`);
-  console.log(`Latency:           ${result.latencyMs}ms`);
-  console.log(`Logprobs Exposed:  ${result.logprobsSupported}`);
-  console.log(`AntSeed KBF Check: ${result.comparison.kbfVerdict}`);
-  console.log(`Assay Purity Call: ${result.scorecard.verdict}`);
-  console.log(`AIP-3 Verdict:     ${result.verdict}`);
-  console.log(`Divergence Note:   ${result.comparison.explanation}`);
+  const d = result.diagnostics;
+  console.log("=== ASSAY LIVE ENDPOINT VERIFIER ===");
+  console.log(`Target:             ${args.url}`);
+  if (args.referenceUrl) {
+    console.log(`Reference:          ${args.referenceUrl}`);
+  }
+  console.log(`Claimed Model:      ${args.model}`);
   console.log(
-    `Metrics:           top1=${(result.scorecard.overallTop1Rate * 100).toFixed(1)}% | mean_logprob=${result.scorecard.overallMeanLogprob.toFixed(4)}`,
+    `Observed Model(s):  ${d.observedModels.length > 0 ? d.observedModels.join(", ") : "<omitted>"} (${d.modelIdStatus})`,
   );
-  console.log(`Scorecard SHA-256: ${result.scorecardSha256}`);
+  console.log(`Verification Mode:  ${d.verificationMode}`);
+  console.log(`Latency:            ${result.latencyMs}ms`);
+  console.log(
+    `Logprobs Exposed:   ${result.logprobsSupported}${d.selfReportedLogprobsIgnored ? " (self-reported greedy logprobs ignored)" : ""}`,
+  );
+  if (d.reasoningParity) {
+    console.log(
+      `Reasoning Parity:   ${d.reasoningParity} (target=${d.targetReasoningTraces}/${d.probeSummaries.length}, ref=${d.referenceReasoningTraces ?? 0}/${d.probeSummaries.length})`,
+    );
+  }
+  if (typeof d.referenceAgreementRate === "number") {
+    console.log(
+      `Ref Agreement:      ${(d.referenceAgreementRate * 100).toFixed(1)}% (exact=${((d.exactMatchRate ?? 0) * 100).toFixed(1)}%)`,
+    );
+  }
+  console.log(`Capability Check:   ${result.scorecard.capabilityProbePassed ? "PASS" : "FAIL"} (${result.comparison.kbfVerdict})`);
+  console.log(`Assay Purity Call:  ${result.scorecard.verdict}`);
+  console.log(`AIP-3 Verdict:      ${result.verdict}`);
+  console.log(`Summary:            ${result.comparison.explanation}`);
+  if (d.verificationMode === "REFERENCE_PREFILL") {
+    console.log(
+      `Prefill Metrics:    top1=${(result.scorecard.overallTop1Rate * 100).toFixed(1)}% | mean_logprob=${result.scorecard.overallMeanLogprob.toFixed(4)}`,
+    );
+  }
+  if (d.findings.length > 0) {
+    console.log("Findings:");
+    for (const finding of d.findings) {
+      console.log(`  - ${finding}`);
+    }
+  }
+  console.log(`Scorecard SHA-256:  ${result.scorecardSha256}`);
 }
 
 main().catch((err: unknown) => {
