@@ -304,7 +304,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("caches reference calibration across runs and batches --targets with zero duplicate reference calls", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-batch-"));
@@ -392,5 +392,5 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

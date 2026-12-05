@@ -19,6 +19,7 @@ coverage/
 __pycache__/
 *.pyc
 .pytest_cache/
+*.egg-info/
 
 # Foundry
 packages/contracts/out/
@@ -30,7 +31,9 @@ packages/contracts/broadcast/
 tmp/
 *.sqlite
 *.db
+assay-state.json
 .gemini/
+.omc/
 .omx/
 .openai/
 .vercel/
