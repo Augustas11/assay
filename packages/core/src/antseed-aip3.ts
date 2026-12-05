@@ -446,6 +446,14 @@ function extractContentAndReasoning(message?: {
   ).filter(Boolean);
   let cleanContent = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "");
 
+  // Handle bare closing </think> when reasoning starts without an opening <think> tag.
+  const bareCloseIdx = cleanContent.search(/<\/think>/i);
+  if (bareCloseIdx !== -1) {
+    const head = cleanContent.slice(0, bareCloseIdx).trim();
+    if (head) thinkMatches.push(head);
+    cleanContent = cleanContent.slice(bareCloseIdx + "</think>".length);
+  }
+
   // Handle truncated reasoning blocks where <think> opened before closing </think>.
   const danglingIdx = cleanContent.search(/<think>/i);
   if (danglingIdx !== -1) {
@@ -712,10 +720,9 @@ async function fetchChatProbe(
     );
   }
 
-  const capabilityProbePassed = matchesExpectedSubstring(
-    response,
-    probe.expectedSubstrings,
-  );
+  const capabilityProbePassed =
+    matchesExpectedSubstring(response, probe.expectedSubstrings) &&
+    !hasPaddingOrPromptCopy(probe.prompt, response);
   const rawContentLogprobs = choice?.logprobs?.content;
   const hasLogprobs =
     Array.isArray(rawContentLogprobs) && rawContentLogprobs.length > 0;
@@ -731,6 +738,31 @@ async function fetchChatProbe(
   };
 }
 
+const MAX_PREFILL_TOKENS_PER_PROBE = 64;
+
+function hasPaddingOrPromptCopy(prompt: string, response: string): boolean {
+  const normPrompt = prompt.trim().replace(/\s+/g, " ").toLowerCase();
+  const normResp = response.trim().replace(/\s+/g, " ").toLowerCase();
+  if (
+    normPrompt.length >= 24 &&
+    normResp.includes(normPrompt.slice(0, Math.ceil(normPrompt.length * 0.6)))
+  ) {
+    return true;
+  }
+  const words = normResp.split(" ").filter(Boolean);
+  if (words.length >= 24) {
+    const fourGrams = new Set<string>();
+    const total = words.length - 3;
+    for (let i = 0; i < total; i++) {
+      fourGrams.add(`${words[i]} ${words[i + 1]} ${words[i + 2]} ${words[i + 3]}`);
+    }
+    if (fourGrams.size / total < 0.5) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parseCompletionEchoLogprobs(
   payload: OpenAiCompletionResponse,
   promptPrefixLength: number,
@@ -743,11 +775,14 @@ function parseCompletionEchoLogprobs(
   const tokens = lp.tokens;
   const tokenLogprobs = Array.isArray(lp.token_logprobs) ? lp.token_logprobs : [];
   const topLogprobs = Array.isArray(lp.top_logprobs) ? lp.top_logprobs : [];
-  const offsets = Array.isArray(lp.text_offset) ? lp.text_offset : [];
+  const offsets = lp.text_offset;
+  if (!Array.isArray(offsets) || offsets.length < tokens.length) {
+    return null;
+  }
 
   const parsed: TokenLogprob[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    if (offsets.length > i && offsets[i] < promptPrefixLength) {
+  for (let i = 0; i < tokens.length && parsed.length < MAX_PREFILL_TOKENS_PER_PROBE; i++) {
+    if (offsets[i] < promptPrefixLength) {
       continue;
     }
     const chosenLogprob = tokenLogprobs[i];
@@ -807,7 +842,7 @@ async function scoreCompletionPrefillOnReference(
     headers.Authorization = `Bearer ${options.apiKey}`;
   }
 
-  const promptPrefix = `${prompt}\n`;
+  const promptPrefix = `User: ${prompt}\nAssistant: `;
   const fullPrompt = `${promptPrefix}${targetResponse}`;
 
   const res = await fetchWithRetry(
@@ -1275,6 +1310,8 @@ export async function probeOpenAiCompatibleEndpoint(
       differentialVerdictOverride = "MODEL_SWAP";
     } else if (referenceAgreementRate < calibratedConsistentThreshold) {
       differentialVerdictOverride = "QUANT_DRIFT";
+    } else if (reasoningParity === "MISSING_ON_TARGET") {
+      differentialVerdictOverride = "QUANT_DRIFT";
     } else {
       differentialVerdictOverride = "CONSISTENT";
     }
@@ -1317,11 +1354,10 @@ export async function probeOpenAiCompatibleEndpoint(
             ),
         );
         const allTokens = [firstResult.tokens, ...restResults.map((r) => r.tokens)];
-        const totalRefTokens = allTokens.reduce(
-          (sum, list) => sum + (list?.length ?? 0),
-          0,
+        const allSucceeded = allTokens.every(
+          (list) => Array.isArray(list) && list.length > 0,
         );
-        if (totalRefTokens > 0) {
+        if (allSucceeded) {
           prefillTokensBySample = allTokens;
           verificationMode = "REFERENCE_PREFILL";
           samples = targetOutcomes.map((o, idx) => ({
@@ -1332,6 +1368,11 @@ export async function probeOpenAiCompatibleEndpoint(
             capabilityProbePassed: o.capabilityProbePassed,
             tokens: prefillTokensBySample?.[idx] ?? [],
           }));
+        } else if (requestedMode === "prefill") {
+          verificationMode = "REFERENCE_PREFILL";
+          prefillFailureReason =
+            restResults.find((r) => r.failureReason)?.failureReason ??
+            "One or more reference prefill probes failed or lacked text_offset.";
         }
       } else if (requestedMode === "prefill") {
         verificationMode = "REFERENCE_PREFILL";
@@ -1495,6 +1536,8 @@ export async function probeOpenAiCompatibleEndpoint(
       } else if (referenceAgreementRate < calibratedSwapThreshold) {
         differentialVerdictOverride = "MODEL_SWAP";
       } else if (referenceAgreementRate < calibratedConsistentThreshold) {
+        differentialVerdictOverride = "QUANT_DRIFT";
+      } else if (reasoningParity === "MISSING_ON_TARGET") {
         differentialVerdictOverride = "QUANT_DRIFT";
       } else {
         differentialVerdictOverride = "CONSISTENT";

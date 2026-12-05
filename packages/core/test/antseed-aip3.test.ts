@@ -470,7 +470,11 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
         }
         const body = JSON.parse(rawBody) as { prompt?: string };
         const fullPrompt = body.prompt ?? "";
-        const prefixLen = fullPrompt.indexOf("\n") + 1;
+        const assistantIdx = fullPrompt.indexOf("\nAssistant: ");
+        const prefixLen =
+          assistantIdx >= 0
+            ? assistantIdx + "\nAssistant: ".length
+            : fullPrompt.indexOf("\n") + 1;
         const tokOffsets = [0, prefixLen, prefixLen + 1, prefixLen + 2];
         const lp = honest ? -0.06 : -0.78;
         const payload = {
@@ -1089,6 +1093,79 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             expect(internalHit).toBe(false);
           },
         );
+      },
+    );
+  });
+
+  it("requires text_offset on prefill, handles bare </think>, and catches prompt-copy/repetition padding as MODEL_SWAP", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    // 1. Bare closing </think> + repetitive/copied padding target -> caught as MODEL_SWAP
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const prompt = body.messages?.[0]?.content ?? "";
+        const answer = answerForPrompt(prompt, "exact");
+        const padded = prompt.includes("binary")
+          ? `Let me think carefully.</think>\n${answer} ${Array(12).fill("repeat block padding").join(" ")}`
+          : `Thinking step.</think>\n${answer}`;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeOpenAiPayload(padded, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "Qwen/Qwen2.5-1.5B-Instruct",
+            }),
+          ),
+        );
+      },
+      async (paddedTargetUrl) => {
+        const res = await verifier.runAudit({
+          modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+          sellerEndpoint: paddedTargetUrl,
+        });
+        expect(res.diagnostics.targetReasoningTraces).toBe(9);
+        expect(res.scorecard.capabilityProbePassed).toBe(false);
+        expect(res.scorecard.verdict).toBe("MODEL_SWAP");
+      },
+    );
+
+    // 2. Reference prefill lacking text_offset fails closed in forced prefill mode
+    await withHttpServer(
+      (req, res, rawBody) => {
+        if (req.url?.endsWith("/v1/completions")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "cmpl-no-offset",
+              choices: [
+                {
+                  text: "ok",
+                  logprobs: {
+                    tokens: ["ok"],
+                    token_logprobs: [-0.05],
+                    top_logprobs: [{ ok: -0.05 }],
+                  },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeOpenAiPayload(answer, 1.0, -0.05, { includeLogprobs: false })));
+      },
+      async (refNoOffsetUrl) => {
+        const res = await verifier.runAudit({
+          modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+          sellerEndpoint: refNoOffsetUrl,
+          referenceEndpoint: refNoOffsetUrl,
+          referenceMode: "prefill",
+        });
+        expect(res.verdict).toBe("UNDETERMINED");
+        expect(res.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
       },
     );
   });

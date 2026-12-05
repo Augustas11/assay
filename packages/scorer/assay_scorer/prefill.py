@@ -85,7 +85,9 @@ def score_evidence_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         ):
             quant_drift = True
 
-    if total_tokens == 0:
+    if len(samples) > 0 and not capability_probe_passed:
+        verdict = "MODEL_SWAP"
+    elif total_tokens == 0:
         verdict = "INSUFFICIENT_SAMPLES"
     elif model_swap:
         verdict = "MODEL_SWAP"
@@ -203,10 +205,11 @@ class PrefillScorer:
         if not self.vllm_url:
             raise ValueError("vllm_url must be provided for openai_vllm backend")
 
+        prompt_prefix = f"User: {prompt}\nAssistant: "
         payload = {
             "model": self.model_id,
-            "prompt": prompt + response,
-            "max_tokens": 1,
+            "prompt": f"{prompt_prefix}{response}",
+            "max_tokens": 0,
             "echo": True,
             "logprobs": 5,
             "temperature": 0,
@@ -226,18 +229,17 @@ class PrefillScorer:
         tokens: list[str] = lp_block["tokens"]
         token_logprobs: list[float | None] = lp_block["token_logprobs"]
         top_logprobs: list[dict[str, float] | None] = lp_block["top_logprobs"]
+        offsets: list[int] | None = lp_block.get("text_offset")
+        if not isinstance(offsets, list) or len(offsets) < len(tokens):
+            raise ValueError("vLLM completions response missing logprobs.text_offset")
 
-        # Skip prompt tokens by matching cumulative string length >= len(prompt)
-        acc = 0
-        start_idx = 0
-        for i, tok in enumerate(tokens):
-            acc += len(tok)
-            if acc > len(prompt):
-                start_idx = i
-                break
+        start_idx = next(
+            (i for i, offset in enumerate(offsets) if offset >= len(prompt_prefix)),
+            len(tokens),
+        )
 
         traces: list[dict[str, Any]] = []
-        for pos, idx in enumerate(range(start_idx, len(tokens))):
+        for pos, idx in enumerate(range(start_idx, min(len(tokens), start_idx + 64))):
             chosen_lp = token_logprobs[idx]
             tops = top_logprobs[idx]
             if chosen_lp is None or not tops:

@@ -126,20 +126,35 @@ def test_replay_verdicts():
     assert swap["verdict"] == "MODEL_SWAP"
 
 
+def test_failed_capability_forces_model_swap():
+    honest_with_failed_cap = _make_bundle("honest")
+    honest_with_failed_cap["samples"][0]["capabilityProbePassed"] = False
+    res = score_evidence_bundle(honest_with_failed_cap)
+    assert res["capabilityProbePassed"] is False
+    assert res["verdict"] == "MODEL_SWAP"
+
+
 def test_openai_vllm_backend_parsing():
+    import json
+
+    captured = {}
+
     def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content.decode("utf-8"))
+        prefix = "User: Hi!\nAssistant: "
         return httpx.Response(
             200,
             json={
                 "choices": [
                     {
                         "logprobs": {
-                            "tokens": ["Hi", "!", " safe", " ok"],
+                            "tokens": ["User: Hi!", "\nAssistant: ", "safe", " ok"],
+                            "text_offset": [0, 9, len(prefix), len(prefix) + 4],
                             "token_logprobs": [-0.1, -0.05, -0.12, -0.08],
                             "top_logprobs": [
-                                {"Hi": -0.1, "Hello": -1.2},
-                                {"!": -0.05, ".": -2.0},
-                                {" safe": -0.12, " bad": -1.4},
+                                {"User: Hi!": -0.1, "Hello": -1.2},
+                                {"\nAssistant: ": -0.05, ".": -2.0},
+                                {"safe": -0.12, " bad": -1.4},
                                 {" ok": -0.08, " no": -1.6},
                             ],
                         }
@@ -151,9 +166,11 @@ def test_openai_vllm_backend_parsing():
     transport = httpx.MockTransport(handler)
     scorer = PrefillScorer(backend="openai_vllm", vllm_url="http://mock-vllm/v1/completions")
     with httpx.Client(transport=transport) as client:
-        traces = scorer.score_pair_openai_vllm("Hi!", " safe ok", client=client)
+        traces = scorer.score_pair_openai_vllm("Hi!", "safe ok", client=client)
 
+    assert captured["payload"]["max_tokens"] == 0
+    assert captured["payload"]["prompt"] == "User: Hi!\nAssistant: safe ok"
     assert len(traces) == 2
-    assert traces[0]["token"] == " safe"
+    assert traces[0]["token"] == "safe"
     assert traces[0]["top1Match"] is True
     assert traces[1]["chosenLogprob"] == -0.08
