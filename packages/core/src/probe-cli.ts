@@ -1,7 +1,34 @@
-import { createAssayAip3Verifier } from "./antseed-aip3.js";
+#!/usr/bin/env node
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  createAssayAip3Verifier,
+  type Aip3AuditResult,
+  type ReferenceDifferentialCache,
+} from "./antseed-aip3.js";
+import { verifyScorecardEip712 } from "./crypto.js";
+import { verifyStapledScorecard } from "./stats.js";
+import type { AssayEip712Attestation, AssayScorecard } from "./types.js";
 
-interface CliArgs {
+const ASSAY_CLI_VERSION = "0.1.0";
+
+class CliArgError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CliArgError";
+  }
+}
+
+interface BatchTargetEntry {
+  name?: string;
+  url: string;
+  ens?: string;
+  apiKey?: string;
+}
+
+interface ProbeCliArgs {
   url?: string;
+  targetsFile?: string;
   model?: string;
   ens: string;
   apiKey?: string;
@@ -10,15 +37,132 @@ interface CliArgs {
   referenceApiKey?: string;
   referenceMode: "auto" | "differential" | "prefill";
   calibrateReference: boolean;
+  saveReferencePath?: string;
+  referenceCachePath?: string;
+  outPath?: string;
+  signingKey?: string;
+  eip712Key?: `0x${string}`;
+  hcsTopicId?: string;
+  hcsSequence?: number;
   concurrency: number;
   timeoutMs: number;
+  failOnDiff: boolean;
+  json: boolean;
+  help: boolean;
+  version: boolean;
+}
+
+interface VerifyCliArgs {
+  filePath?: string;
+  expectedEns?: string;
+  expectedModel?: string;
+  pubkeyPath?: string;
+  maxAgeSec: number;
+  allowDiff: boolean;
   json: boolean;
   help: boolean;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+function serializeJson(value: unknown): string {
+  return JSON.stringify(
+    value,
+    (_k, v) => (typeof v === "bigint" ? v.toString() : v),
+    2,
+  );
+}
+
+function writeJsonFile(filePath: string, value: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${serializeJson(value)}\n`, "utf8");
+}
+
+function validateHttpUrl(rawUrl: string, flagName: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new CliArgError(`Invalid URL for ${flagName}: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new CliArgError(
+      `Unsupported protocol '${parsed.protocol}' for ${flagName}; expected http: or https:`,
+    );
+  }
+  return parsed.toString();
+}
+
+function resolveSigningKeyPem(rawOrPath?: string): string | undefined {
+  const val = rawOrPath?.trim();
+  if (!val) return undefined;
+  if (val.includes("BEGIN") && val.includes("PRIVATE KEY")) {
+    return val;
+  }
+  try {
+    return readFileSync(val, "utf8");
+  } catch (err) {
+    throw new CliArgError(
+      `Unable to read --signing-key file '${val}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function tokenizeArgv(argv: string[]): Array<{ flag: string; inlineVal?: string; isPositional: boolean }> {
+  const out: Array<{ flag: string; inlineVal?: string; isPositional: boolean }> = [];
+  for (const token of argv) {
+    if (token === "--") continue;
+    if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx !== -1) {
+        out.push({
+          flag: token.slice(0, eqIdx),
+          inlineVal: token.slice(eqIdx + 1),
+          isPositional: false,
+        });
+      } else {
+        out.push({ flag: token, isPositional: false });
+      }
+    } else if (token.startsWith("-") && token.length > 1) {
+      out.push({ flag: token, isPositional: false });
+    } else {
+      out.push({ flag: token, isPositional: true });
+    }
+  }
+  return out;
+}
+
+function consumeValue(
+  tokens: Array<{ flag: string; inlineVal?: string; isPositional: boolean }>,
+  index: number,
+  flagName: string,
+): { value: string; nextIndex: number } {
+  const cur = tokens[index];
+  if (cur.inlineVal !== undefined) {
+    if (!cur.inlineVal.trim()) {
+      throw new CliArgError(`Empty value provided for ${flagName}`);
+    }
+    return { value: cur.inlineVal, nextIndex: index };
+  }
+  const next = tokens[index + 1];
+  if (!next || !next.isPositional) {
+    throw new CliArgError(`Missing value for ${flagName}`);
+  }
+  return { value: next.flag, nextIndex: index + 1 };
+}
+
+function parseProbeArgs(argv: string[]): ProbeCliArgs {
   const envRefMode = process.env.ASSAY_REFERENCE_MODE;
-  const args: CliArgs = {
+  if (
+    envRefMode &&
+    envRefMode !== "auto" &&
+    envRefMode !== "differential" &&
+    envRefMode !== "prefill"
+  ) {
+    throw new CliArgError(
+      `Invalid ASSAY_REFERENCE_MODE '${envRefMode}'; expected auto | differential | prefill`,
+    );
+  }
+
+  const args: ProbeCliArgs = {
     url: process.env.ASSAY_TARGET_URL,
     model: process.env.ASSAY_TARGET_MODEL,
     ens: "live-seller.providers.assay.eth",
@@ -31,117 +175,405 @@ function parseArgs(argv: string[]): CliArgs {
         ? envRefMode
         : "auto",
     calibrateReference: true,
+    signingKey: process.env.ASSAY_SIGNING_KEY_PEM,
+    eip712Key: process.env.ASSAY_EIP712_PRIVATE_KEY as `0x${string}` | undefined,
     concurrency: 1,
     timeoutMs: 30_000,
+    failOnDiff: false,
+    json: false,
+    help: false,
+    version: false,
+  };
+
+  const tokens = tokenizeArgv(argv);
+  for (let i = 0; i < tokens.length; i++) {
+    const { flag, isPositional } = tokens[i];
+    if (isPositional) {
+      throw new CliArgError(
+        `Unexpected positional argument '${flag}'. Run 'assay --help' for usage.`,
+      );
+    }
+
+    switch (flag) {
+      case "--help":
+      case "-h":
+        args.help = true;
+        break;
+      case "--version":
+      case "-v":
+        args.version = true;
+        break;
+      case "--json":
+        args.json = true;
+        break;
+      case "--no-calibrate":
+        args.calibrateReference = false;
+        break;
+      case "--fail-on-diff":
+      case "--strict-exit":
+        args.failOnDiff = true;
+        break;
+      case "--url": {
+        const res = consumeValue(tokens, i, "--url");
+        args.url = validateHttpUrl(res.value, "--url");
+        i = res.nextIndex;
+        break;
+      }
+      case "--targets": {
+        const res = consumeValue(tokens, i, "--targets");
+        args.targetsFile = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--model": {
+        const res = consumeValue(tokens, i, "--model");
+        args.model = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--ens": {
+        const res = consumeValue(tokens, i, "--ens");
+        args.ens = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--api-key": {
+        const res = consumeValue(tokens, i, "--api-key");
+        args.apiKey = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--reference-url": {
+        const res = consumeValue(tokens, i, "--reference-url");
+        args.referenceUrl = validateHttpUrl(res.value, "--reference-url");
+        i = res.nextIndex;
+        break;
+      }
+      case "--reference-model": {
+        const res = consumeValue(tokens, i, "--reference-model");
+        args.referenceModel = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--reference-api-key": {
+        const res = consumeValue(tokens, i, "--reference-api-key");
+        args.referenceApiKey = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--reference-mode": {
+        const res = consumeValue(tokens, i, "--reference-mode");
+        if (
+          res.value !== "auto" &&
+          res.value !== "differential" &&
+          res.value !== "prefill"
+        ) {
+          throw new CliArgError(
+            `Invalid --reference-mode '${res.value}'; expected auto | differential | prefill`,
+          );
+        }
+        args.referenceMode = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--save-reference": {
+        const res = consumeValue(tokens, i, "--save-reference");
+        args.saveReferencePath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--reference-cache": {
+        const res = consumeValue(tokens, i, "--reference-cache");
+        args.referenceCachePath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--out":
+      case "-o": {
+        const res = consumeValue(tokens, i, flag);
+        args.outPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--signing-key": {
+        const res = consumeValue(tokens, i, "--signing-key");
+        args.signingKey = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--eip712-key": {
+        const res = consumeValue(tokens, i, "--eip712-key");
+        if (!/^0x[0-9a-fA-F]{64}$/.test(res.value.trim())) {
+          throw new CliArgError("Invalid --eip712-key; expected 0x-prefixed 32-byte hex private key");
+        }
+        args.eip712Key = res.value.trim() as `0x${string}`;
+        i = res.nextIndex;
+        break;
+      }
+      case "--hcs-topic": {
+        const res = consumeValue(tokens, i, "--hcs-topic");
+        args.hcsTopicId = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--hcs-seq": {
+        const res = consumeValue(tokens, i, "--hcs-seq");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          throw new CliArgError(`Invalid --hcs-seq '${res.value}'; expected non-negative integer`);
+        }
+        args.hcsSequence = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      case "--concurrency": {
+        const res = consumeValue(tokens, i, "--concurrency");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new CliArgError(`Invalid --concurrency '${res.value}'; expected integer >= 1`);
+        }
+        args.concurrency = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      case "--timeout-ms": {
+        const res = consumeValue(tokens, i, "--timeout-ms");
+        const parsed = Number(res.value);
+        if (!Number.isFinite(parsed) || parsed < 100) {
+          throw new CliArgError(`Invalid --timeout-ms '${res.value}'; expected number >= 100`);
+        }
+        args.timeoutMs = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      default:
+        throw new CliArgError(`Unknown flag: ${flag}`);
+    }
+  }
+
+  if (args.url) {
+    args.url = validateHttpUrl(args.url, "--url");
+  }
+  if (args.referenceUrl) {
+    args.referenceUrl = validateHttpUrl(args.referenceUrl, "--reference-url");
+  }
+  return args;
+}
+
+function parseVerifyArgs(argv: string[]): VerifyCliArgs {
+  const args: VerifyCliArgs = {
+    maxAgeSec: 7 * 86400,
+    allowDiff: false,
     json: false,
     help: false,
   };
-
-  for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i];
-    if (flag === "--help" || flag === "-h") {
-      args.help = true;
-    } else if (flag === "--json") {
-      args.json = true;
-    } else if (flag === "--no-calibrate") {
-      args.calibrateReference = false;
-    } else if (flag === "--url" && argv[i + 1]) {
-      args.url = argv[++i];
-    } else if (flag === "--model" && argv[i + 1]) {
-      args.model = argv[++i];
-    } else if (flag === "--ens" && argv[i + 1]) {
-      args.ens = argv[++i];
-    } else if (flag === "--api-key" && argv[i + 1]) {
-      args.apiKey = argv[++i];
-    } else if (flag === "--reference-url" && argv[i + 1]) {
-      args.referenceUrl = argv[++i];
-    } else if (flag === "--reference-model" && argv[i + 1]) {
-      args.referenceModel = argv[++i];
-    } else if (flag === "--reference-api-key" && argv[i + 1]) {
-      args.referenceApiKey = argv[++i];
-    } else if (flag === "--reference-mode" && argv[i + 1]) {
-      const val = argv[++i];
-      if (val === "auto" || val === "differential" || val === "prefill") {
-        args.referenceMode = val;
+  const tokens = tokenizeArgv(argv);
+  for (let i = 0; i < tokens.length; i++) {
+    const { flag, isPositional } = tokens[i];
+    if (isPositional) {
+      if (!args.filePath) {
+        args.filePath = flag;
+        continue;
       }
-    } else if (flag === "--concurrency" && argv[i + 1]) {
-      const parsed = Number(argv[++i]);
-      if (Number.isFinite(parsed) && parsed >= 1) {
-        args.concurrency = Math.floor(parsed);
+      throw new CliArgError(`Unexpected positional argument '${flag}'`);
+    }
+    switch (flag) {
+      case "--help":
+      case "-h":
+        args.help = true;
+        break;
+      case "--json":
+        args.json = true;
+        break;
+      case "--allow-diff":
+        args.allowDiff = true;
+        break;
+      case "--file": {
+        const res = consumeValue(tokens, i, "--file");
+        args.filePath = res.value;
+        i = res.nextIndex;
+        break;
       }
-    } else if (flag === "--timeout-ms" && argv[i + 1]) {
-      const parsed = Number(argv[++i]);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        args.timeoutMs = parsed;
+      case "--expected-ens": {
+        const res = consumeValue(tokens, i, "--expected-ens");
+        args.expectedEns = res.value.trim();
+        i = res.nextIndex;
+        break;
       }
+      case "--expected-model": {
+        const res = consumeValue(tokens, i, "--expected-model");
+        args.expectedModel = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--pubkey": {
+        const res = consumeValue(tokens, i, "--pubkey");
+        args.pubkeyPath = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--max-age-sec": {
+        const res = consumeValue(tokens, i, "--max-age-sec");
+        const parsed = Number(res.value);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new CliArgError(`Invalid --max-age-sec '${res.value}'; expected positive number`);
+        }
+        args.maxAgeSec = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      default:
+        throw new CliArgError(`Unknown verify flag: ${flag}`);
     }
   }
   return args;
 }
 
-function printUsage(): void {
-  console.log(
+function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
+  const write = stream === "stderr" ? console.error : console.log;
+  write(
     [
-      "Usage: pnpm run probe -- --url <seller-url> --model <claimed-model> [options]",
+      `Assay CLI v${ASSAY_CLI_VERSION}`,
+      "Usage:",
+      "  assay [probe] --url <url> --model <id> [options]",
+      "  assay verify <scorecard.json> [--expected-ens <ens>] [--expected-model <id>] [--json]",
+      "  node packages/core/dist/probe-cli.js ...   (or: pnpm -s run probe -- ...)",
       "",
-      "Options:",
+      "Probe Options:",
       "  --url <url>                   Target OpenAI-compatible base or /v1/chat/completions URL (or ASSAY_TARGET_URL)",
+      "  --targets <path>              Batch file of targets (JSON array/object or newline-separated URLs)",
       "  --model <id>                  Claimed model artifact ID (or ASSAY_TARGET_MODEL)",
-      "  --reference-url <url>         Trusted reference endpoint for prefill logprobs or differential agreement (or ASSAY_REFERENCE_URL)",
+      "  --reference-url <url>         Trusted reference URL (or ASSAY_REFERENCE_URL). Note: exact /v1/chat/completions skips /v1/completions auto-prefill",
       "  --reference-model <id>        Model ID on reference endpoint if different (or ASSAY_REFERENCE_MODEL)",
       "  --reference-api-key <key>     Optional Bearer API key for reference endpoint (or ASSAY_REFERENCE_API_KEY)",
       "  --reference-mode <mode>       auto | differential | prefill (default: auto)",
       "  --no-calibrate                Skip second reference pass in differential mode (use static 80%/45% cutoffs)",
+      "  --save-reference <path>       Save differential reference responses & calibration to JSON cache file",
+      "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
+      "  --signing-key <path-or-pem>   Persistent Ed25519 PKCS#8 private key for repeatable auditor identity",
+      "  --eip712-key <0x-hex>         Optional EVM private key to sign AssayEscrowGuard EIP-712 attestation",
+      "  --hcs-topic <id>              Optional HCS topic ID stamp (default: unanchored-local)",
+      "  --hcs-seq <n>                 Optional HCS sequence number (default: 0)",
       "  --concurrency <n>             Max concurrent probe requests per endpoint (default: 1)",
       "  --ens <name>                  Provider ENS identifier (default: live-seller.providers.assay.eth)",
       "  --api-key <key>               Optional Bearer API key for target seller (or ASSAY_TARGET_API_KEY)",
       "  --timeout-ms <ms>             Per-probe timeout in milliseconds (default: 30000)",
-      "  --json                        Emit raw JSON output",
+      "  --fail-on-diff                Semantic exit codes: 0=SAME, 2=DIFF, 3=UNDETERMINED, 1=error",
+      "  --out, -o <path>              Write clean JSON output to file",
+      "  --json                        Emit strict JSON (both success and error payloads go to stdout)",
+      "  -v, --version                 Print CLI version",
       "  -h, --help                    Show this help message",
     ].join("\n"),
   );
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
-  if (args.help) {
-    printUsage();
-    process.exit(0);
+function printVerifyUsage(stream: "stdout" | "stderr" = "stdout"): void {
+  const write = stream === "stderr" ? console.error : console.log;
+  write(
+    [
+      "Usage: assay verify <scorecard.json> [options]",
+      "",
+      "Options:",
+      "  --file <path>                 Scorecard JSON file path (if not passed positionally)",
+      "  --expected-ens <ens>          Assert provider ENS binding (defaults to scorecard.providerEns)",
+      "  --expected-model <id>         Assert claimed model ID binding (defaults to scorecard.claimedModelId)",
+      "  --pubkey <path>               Expected Ed25519 SPKI public key PEM file",
+      "  --max-age-sec <n>             Max scorecard age in seconds (default: 604800 / 7d)",
+      "  --allow-diff                  Exit 0 if signature+binding+fresh pass even when verdict != CONSISTENT",
+      "  --json                        Emit JSON verification report",
+      "  -h, --help                    Show verify help",
+    ].join("\n"),
+  );
+}
+
+function loadBatchTargets(filePath: string): BatchTargetEntry[] {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (err) {
+    throw new CliArgError(
+      `Unable to read --targets file '${filePath}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliArgError(`Batch --targets file '${filePath}' is empty`);
   }
 
-  if (!args.url || !args.model) {
-    console.error("Error: both --url and --model are required.");
-    printUsage();
-    process.exit(1);
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new CliArgError(
+        `Invalid JSON in --targets file '${filePath}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const rawList = Array.isArray(parsed)
+      ? parsed
+      : (parsed as { targets?: unknown[] }).targets;
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      throw new CliArgError(`No targets found in JSON '${filePath}'`);
+    }
+    return rawList.map((item, idx) => {
+      if (typeof item === "string") {
+        return { name: `target-${idx + 1}`, url: validateHttpUrl(item, `--targets[${idx}]`) };
+      }
+      const obj = item as Partial<BatchTargetEntry>;
+      if (!obj.url) {
+        throw new CliArgError(`Missing url at --targets[${idx}]`);
+      }
+      return {
+        name: obj.name ?? `target-${idx + 1}`,
+        url: validateHttpUrl(obj.url, `--targets[${idx}].url`),
+        ens: obj.ens,
+        apiKey: obj.apiKey,
+      };
+    });
   }
 
-  const verifier = createAssayAip3Verifier();
-  const result = await verifier.runAudit({
-    modelId: args.model,
-    sellerEndpoint: args.url,
-    providerEns: args.ens,
-    apiKey: args.apiKey,
-    referenceEndpoint: args.referenceUrl,
-    referenceModelId: args.referenceModel,
-    referenceApiKey: args.referenceApiKey,
-    referenceMode: args.referenceMode,
-    calibrateReference: args.calibrateReference,
-    concurrency: args.concurrency,
-    timeoutMs: args.timeoutMs,
-  });
-
-  if (args.json) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (lines.length === 0) {
+    throw new CliArgError(`No target URLs found in '${filePath}'`);
   }
+  return lines.map((line, idx) => ({
+    name: `target-${idx + 1}`,
+    url: validateHttpUrl(line, `--targets line ${idx + 1}`),
+  }));
+}
 
+function loadReferenceCache(filePath: string): ReferenceDifferentialCache {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (err) {
+    throw new CliArgError(
+      `Unable to read --reference-cache '${filePath}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let parsed: Partial<ReferenceDifferentialCache>;
+  try {
+    parsed = JSON.parse(raw) as Partial<ReferenceDifferentialCache>;
+  } catch {
+    throw new CliArgError(`Invalid JSON in --reference-cache '${filePath}'`);
+  }
+  if (parsed.version !== 1 || !Array.isArray(parsed.probes) || parsed.probes.length === 0) {
+    throw new CliArgError(`Invalid ReferenceDifferentialCache structure in '${filePath}'`);
+  }
+  return parsed as ReferenceDifferentialCache;
+}
+
+function printHumanAudit(url: string, model: string, result: Aip3AuditResult, refUrl?: string): void {
   const d = result.diagnostics;
   console.log("=== ASSAY LIVE ENDPOINT VERIFIER ===");
-  console.log(`Target:             ${args.url}`);
-  if (args.referenceUrl) {
-    console.log(`Reference:          ${args.referenceUrl}`);
+  console.log(`Target:             ${url}`);
+  if (refUrl) {
+    console.log(`Reference:          ${refUrl}`);
   }
-  console.log(`Claimed Model:      ${args.model}`);
+  console.log(`Claimed Model:      ${model}`);
   console.log(
     `Observed Model(s):  ${d.observedModels.length > 0 ? d.observedModels.join(", ") : "<omitted>"} (${d.modelIdStatus})`,
   );
@@ -170,9 +602,16 @@ async function main(): Promise<void> {
   console.log(`AIP-3 Verdict:      ${result.verdict}`);
   console.log(`Summary:            ${result.comparison.explanation}`);
   if (d.verificationMode === "REFERENCE_PREFILL") {
-    console.log(
-      `Prefill Metrics:    top1=${(result.scorecard.overallTop1Rate * 100).toFixed(1)}% | mean_logprob=${result.scorecard.overallMeanLogprob.toFixed(4)}`,
-    );
+    const greedyTokens = result.scorecard.byClass.greedy?.tokenCount ?? 0;
+    if (greedyTokens > 0) {
+      console.log(
+        `Prefill Metrics:    top1=${(result.scorecard.overallTop1Rate * 100).toFixed(1)}% | mean_logprob=${result.scorecard.overallMeanLogprob.toFixed(4)} (${greedyTokens} tokens)`,
+      );
+    } else {
+      console.log(
+        "Prefill Metrics:    0 tokens scored (reference prefill unavailable)",
+      );
+    }
   }
   if (d.findings.length > 0) {
     console.log("Findings:");
@@ -183,8 +622,333 @@ async function main(): Promise<void> {
   console.log(`Scorecard SHA-256:  ${result.scorecardSha256}`);
 }
 
+function exitCodeForVerdict(verdict: string, failOnDiff: boolean): number {
+  if (!failOnDiff) return 0;
+  if (verdict === "SAME") return 0;
+  if (verdict === "DIFF") return 2;
+  return 3;
+}
+
+async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
+  const jsonRequested = rawArgv.includes("--json");
+  let args: VerifyCliArgs;
+  try {
+    args = parseVerifyArgs(rawArgv);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (jsonRequested) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+      printVerifyUsage("stderr");
+    }
+    process.exit(1);
+  }
+
+  if (args.help) {
+    printVerifyUsage("stdout");
+    process.exit(0);
+  }
+  if (!args.filePath) {
+    const msg = "Scorecard JSON file path is required for 'assay verify <file>'";
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+      printVerifyUsage("stderr");
+    }
+    process.exit(1);
+  }
+
+  let parsed: Partial<Aip3AuditResult>;
+  try {
+    parsed = JSON.parse(readFileSync(args.filePath, "utf8")) as Partial<Aip3AuditResult>;
+  } catch (err) {
+    const msg = `Failed to read/parse '${args.filePath}': ${err instanceof Error ? err.message : String(err)}`;
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "VERIFY_ERROR", error: msg }));
+    } else {
+      console.error(`Verify failed: ${msg}`);
+    }
+    process.exit(1);
+  }
+
+  const scorecard = parsed.scorecard as AssayScorecard | undefined;
+  const sig = parsed.ed25519Signature;
+  const pubkey = args.pubkeyPath
+    ? readFileSync(args.pubkeyPath, "utf8")
+    : parsed.ed25519PublicKeyPem;
+
+  if (!scorecard || !sig || !pubkey) {
+    const msg = "File does not contain scorecard, ed25519Signature, and ed25519PublicKeyPem";
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "VERIFY_ERROR", error: msg }));
+    } else {
+      console.error(`Verify failed: ${msg}`);
+    }
+    process.exit(1);
+  }
+
+  const expectedEns = args.expectedEns ?? scorecard.providerEns;
+  const expectedModel = args.expectedModel ?? scorecard.claimedModelId;
+  const claims = verifyStapledScorecard(
+    scorecard,
+    sig,
+    pubkey,
+    expectedEns,
+    expectedModel,
+    Math.floor(Date.now() / 1000),
+    args.maxAgeSec,
+  );
+
+  let eip712Valid: boolean | null = null;
+  if (parsed.eip712Attestation && parsed.eip712Signature && parsed.eip712Signer) {
+    const rawAtt = parsed.eip712Attestation as AssayEip712Attestation & {
+      hcsSeq: bigint | string | number;
+      windowEnd: bigint | string | number;
+    };
+    const reconstructed: AssayEip712Attestation = {
+      ...rawAtt,
+      hcsSeq: BigInt(rawAtt.hcsSeq),
+      windowEnd: BigInt(rawAtt.windowEnd),
+    };
+    eip712Valid = await verifyScorecardEip712(
+      reconstructed,
+      parsed.eip712Signature,
+      parsed.eip712Signer,
+    );
+    if (!eip712Valid) {
+      claims.reasons.push("EIP-712 attestation signature invalid");
+    }
+  }
+
+  const verified =
+    claims["audit.signature"] &&
+    claims["audit.binding"] &&
+    claims["audit.fresh"] &&
+    (args.allowDiff || claims["audit.consistent"]) &&
+    (eip712Valid === null || eip712Valid);
+
+  if (args.json) {
+    console.log(
+      serializeJson({
+        ok: true,
+        verified,
+        verdict: scorecard.verdict,
+        providerEns: scorecard.providerEns,
+        claimedModelId: scorecard.claimedModelId,
+        claims,
+        ...(eip712Valid !== null ? { eip712Valid } : {}),
+      }),
+    );
+  } else {
+    console.log("=== ASSAY SCORECARD VERIFICATION ===");
+    console.log(`File:          ${args.filePath}`);
+    console.log(`Provider ENS:  ${scorecard.providerEns}`);
+    console.log(`Model ID:      ${scorecard.claimedModelId}`);
+    console.log(`Verdict:       ${scorecard.verdict}`);
+    console.log(`Ed25519 Sig:   ${claims["audit.signature"]}`);
+    console.log(`Binding:       ${claims["audit.binding"]}`);
+    console.log(`Fresh:         ${claims["audit.fresh"]}`);
+    console.log(`Consistent:    ${claims["audit.consistent"]}`);
+    if (eip712Valid !== null) {
+      console.log(`EIP-712 Sig:   ${eip712Valid}`);
+    }
+    if (claims.reasons.length > 0) {
+      console.log(`Reasons:       ${claims.reasons.join("; ")}`);
+    }
+    console.log(`Verified:      ${verified}`);
+  }
+
+  process.exit(verified ? 0 : 2);
+}
+
+async function runProbeCommand(rawArgv: string[]): Promise<void> {
+  const jsonRequested = rawArgv.includes("--json");
+  let args: ProbeCliArgs;
+  try {
+    args = parseProbeArgs(rawArgv);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (jsonRequested) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+      printProbeUsage("stderr");
+    }
+    process.exit(1);
+  }
+
+  if (args.version) {
+    console.log(ASSAY_CLI_VERSION);
+    process.exit(0);
+  }
+  if (args.help) {
+    printProbeUsage("stdout");
+    process.exit(0);
+  }
+
+  if ((!args.url && !args.targetsFile) || !args.model) {
+    const msg = "Both --url (or --targets) and --model are required.";
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+      printProbeUsage("stderr");
+    }
+    process.exit(1);
+  }
+
+  let signingPrivateKeyPem: string | undefined;
+  let loadedCache: ReferenceDifferentialCache | undefined;
+  let targets: BatchTargetEntry[] | null = null;
+  try {
+    signingPrivateKeyPem = resolveSigningKeyPem(args.signingKey);
+    if (args.referenceCachePath) {
+      loadedCache = loadReferenceCache(args.referenceCachePath);
+    }
+    if (args.targetsFile) {
+      targets = loadBatchTargets(args.targetsFile);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exit(1);
+  }
+
+  const verifier = createAssayAip3Verifier();
+
+  try {
+    if (targets) {
+      const results: Array<{ target: BatchTargetEntry; audit: Aip3AuditResult }> = [];
+      let activeCache = loadedCache;
+
+      for (const target of targets) {
+        const audit = await verifier.runAudit({
+          modelId: args.model,
+          sellerEndpoint: target.url,
+          providerEns: target.ens ?? args.ens,
+          apiKey: target.apiKey ?? args.apiKey,
+          referenceEndpoint: activeCache ? undefined : args.referenceUrl,
+          referenceModelId: args.referenceModel,
+          referenceApiKey: args.referenceApiKey,
+          referenceMode: args.referenceMode,
+          referenceCache: activeCache,
+          calibrateReference: args.calibrateReference,
+          concurrency: args.concurrency,
+          timeoutMs: args.timeoutMs,
+          signingPrivateKeyPem,
+          eip712PrivateKey: args.eip712Key,
+          hcsTopicId: args.hcsTopicId,
+          hcsSequence: args.hcsSequence,
+        });
+        if (!activeCache && audit.referenceCache) {
+          activeCache = audit.referenceCache;
+          if (args.saveReferencePath) {
+            writeJsonFile(args.saveReferencePath, activeCache);
+          }
+        }
+        results.push({ target, audit });
+      }
+
+      const payload = {
+        ok: true,
+        modelId: args.model,
+        referenceUsed: args.referenceCachePath ?? args.referenceUrl ?? null,
+        results: results.map((r) => ({
+          name: r.target.name,
+          url: r.target.url,
+          ...r.audit,
+        })),
+      };
+      if (args.outPath) {
+        writeJsonFile(args.outPath, payload);
+      }
+      if (args.json) {
+        console.log(serializeJson(payload));
+      } else {
+        console.log(`=== ASSAY BATCH AUDIT (${results.length} TARGETS) ===`);
+        for (const r of results) {
+          const agr =
+            typeof r.audit.diagnostics.referenceAgreementRate === "number"
+              ? `${(r.audit.diagnostics.referenceAgreementRate * 100).toFixed(1)}%`
+              : "n/a";
+          console.log(
+            `- ${r.target.name ?? r.target.url}: ${r.audit.verdict} / ${r.audit.scorecard.verdict} | modelId=${r.audit.diagnostics.modelIdStatus} | agree=${agr} | reason=${r.audit.diagnostics.reasoningParity ?? "n/a"}`,
+          );
+        }
+      }
+
+      if (args.failOnDiff) {
+        const hasDiff = results.some((r) => r.audit.verdict === "DIFF");
+        const hasUndet = results.some((r) => r.audit.verdict === "UNDETERMINED");
+        process.exit(hasDiff ? 2 : hasUndet ? 3 : 0);
+      }
+      return;
+    }
+
+    const result = await verifier.runAudit({
+      modelId: args.model,
+      sellerEndpoint: args.url!,
+      providerEns: args.ens,
+      apiKey: args.apiKey,
+      referenceEndpoint: loadedCache ? undefined : args.referenceUrl,
+      referenceModelId: args.referenceModel,
+      referenceApiKey: args.referenceApiKey,
+      referenceMode: args.referenceMode,
+      referenceCache: loadedCache,
+      calibrateReference: args.calibrateReference,
+      concurrency: args.concurrency,
+      timeoutMs: args.timeoutMs,
+      signingPrivateKeyPem,
+      eip712PrivateKey: args.eip712Key,
+      hcsTopicId: args.hcsTopicId,
+      hcsSequence: args.hcsSequence,
+    });
+
+    if (args.saveReferencePath && result.referenceCache) {
+      writeJsonFile(args.saveReferencePath, result.referenceCache);
+    }
+    if (args.outPath) {
+      writeJsonFile(args.outPath, result);
+    }
+    if (args.json) {
+      console.log(serializeJson(result));
+    } else {
+      printHumanAudit(args.url!, args.model, result, args.referenceUrl);
+    }
+    process.exit(exitCodeForVerdict(result.verdict, args.failOnDiff));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "PROBE_ERROR", error: msg }));
+    } else {
+      console.error(`Probe failed: ${msg}`);
+    }
+    process.exit(1);
+  }
+}
+
+async function main(): Promise<void> {
+  const raw = process.argv.slice(2);
+  if (raw[0] === "verify") {
+    await runVerifySubcommand(raw.slice(1));
+    return;
+  }
+  const probeArgv = raw[0] === "probe" ? raw.slice(1) : raw;
+  await runProbeCommand(probeArgv);
+}
+
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(`Probe failed: ${message}`);
+  if (process.argv.includes("--json")) {
+    console.log(serializeJson({ ok: false, code: "PROBE_ERROR", error: message }));
+  } else {
+    console.error(`Probe failed: ${message}`);
+  }
   process.exit(1);
 });

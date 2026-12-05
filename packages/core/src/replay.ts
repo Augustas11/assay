@@ -92,6 +92,10 @@ const isCli =
   process.argv[1].endsWith("replay.js");
 
 if (isCli) {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    console.log("Usage: node packages/core/dist/replay.js [--mode replay]");
+    process.exit(0);
+  }
   const res = await runDeterministicReplay();
   console.log("=== ASSAY DETERMINISTIC REPLAY VERIFICATION ===");
   for (const c of res.checks) {
