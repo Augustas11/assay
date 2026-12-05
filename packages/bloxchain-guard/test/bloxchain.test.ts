@@ -3,6 +3,9 @@ import { generateSignedDemoEnvelopes } from "@assay/core";
 import {
   BLOXCHAIN_SEPOLIA_ADDRESSES,
   createInitialEscrowStates,
+  encodeClaimRewardsCalldata,
+  encodePostBondCalldata,
+  encodeSubmitVerdictCalldata,
   evaluateWatchdogAction,
   getAssayBloxchainPolicy,
 } from "../src/index.js";
@@ -48,5 +51,22 @@ describe("@assay/bloxchain-guard", () => {
     expect(swapAfter.queuedSettlementEth).toBe("0.00");
     expect(swapAfter.lastActionNote).toContain("MODEL_SWAP");
     expect(swapAfter.lastCalldataPreview).toMatch(/^0x/);
+  });
+
+  it("encodes AssayArena postBondToEnter, submitVerdict, and claimRewards calldata", () => {
+    const bondData = encodePostBondCalldata(4n);
+    const verdictData = encodeSubmitVerdictCalldata({
+      roundId: 4n,
+      verdictCode: 2,
+      scorecardSha256: `0x${"ab".repeat(32)}`,
+      toolTag: "assay-prefill-cli",
+    });
+    const claimData = encodeClaimRewardsCalldata();
+
+    expect(bondData).toMatch(/^0x[0-9a-f]+$/i);
+    expect(bondData.length).toBe(10 + 64);
+    expect(verdictData).toMatch(/^0x[0-9a-f]+$/i);
+    expect(verdictData.length).toBeGreaterThan(200);
+    expect(claimData).toMatch(/^0x[0-9a-f]{8}$/i);
   });
 });

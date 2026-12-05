@@ -25,6 +25,44 @@ export const ASSAY_ESCROW_GUARD_ABI = parseAbi([
   "function resolveDisputeRefund(bytes32 providerEnsNode, address refundRecipient) external",
 ]);
 
+export const ASSAY_ARENA_ABI = parseAbi([
+  "function postBondToEnter(uint256 roundId) external payable",
+  "function submitVerdict(uint256 roundId, uint8 verdict, bytes32 scorecardSha256, string toolTag) external",
+  "function claimRewards() external",
+  "function getRoundSummary(uint256 roundId) external view returns (bytes32 targetCommitment, string claimedModelId, uint256 bondWei, uint256 bountyPoolWei, uint64 commitDeadline, bool settled, uint8 consensusVerdict, string revealedTargetEns, uint256 bondedCount)",
+]);
+
+/** Encode EIP-1193 calldata for `AssayArena.postBondToEnter(roundId)`. */
+export function encodePostBondCalldata(roundId: bigint): `0x${string}` {
+  return encodeFunctionData({
+    abi: ASSAY_ARENA_ABI,
+    functionName: "postBondToEnter",
+    args: [roundId],
+  });
+}
+
+/** Encode EIP-1193 calldata for `AssayArena.submitVerdict(...)`. */
+export function encodeSubmitVerdictCalldata(params: {
+  roundId: bigint;
+  verdictCode: number;
+  scorecardSha256: `0x${string}`;
+  toolTag: string;
+}): `0x${string}` {
+  return encodeFunctionData({
+    abi: ASSAY_ARENA_ABI,
+    functionName: "submitVerdict",
+    args: [params.roundId, params.verdictCode, params.scorecardSha256, params.toolTag],
+  });
+}
+
+/** Encode EIP-1193 calldata for `AssayArena.claimRewards()`. */
+export function encodeClaimRewardsCalldata(): `0x${string}` {
+  return encodeFunctionData({
+    abi: ASSAY_ARENA_ABI,
+    functionName: "claimRewards",
+  });
+}
+
 export type EscrowAccountStatus =
   | "IDLE"
   | "QUEUED_TIMELOCK"
