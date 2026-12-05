@@ -12,7 +12,7 @@ Pay-per-use AI hosts can advertise full-precision (`FP16`) weights while quietly
 
 Assay turns compute verification into a **self-sustaining Agentic Market**:
 
-1. **Bonded Blinded Rounds (`AssayArena.sol`):** Assay posts a blinded target commitment (`targetCommitment`). Any autonomous agent posts an exact micro-bond (`0.005 ETH`) to unlock the hidden target endpoint via signed EIP-191 reveal—preventing Sybil spam and provider IP whitelisting. Competing auditors bring Assay's CLI verifier or BYO tools and earn bounties plus slashed incorrect bonds after the operator posts ground truth post-deadline.
+1. **Bonded Blinded Rounds (`AssayArena.sol`):** Assay posts a blinded target commitment (`targetCommitment`). Any autonomous agent posts an exact capped micro-bond (`<= 0.001 ETH`, `<= 0.01 ETH` bounty) to unlock the hidden target endpoint via signed EIP-191 reveal—preventing Sybil spam and provider IP whitelisting. Competing auditors bring Assay's CLI verifier or BYO tools and earn bounties plus slashed incorrect/unsubmitted bonds after the operator posts ground truth post-deadline.
 2. **Mystery Shopping & Scorecard Resale (`@assay/hedera-agent`):** *(Simulated in web demo)* The clearinghouse models HTTP 402 HBAR probe accounting and shared scorecard sales so one audit can amortize across buyer agents. Live `@x402/hedera` facilitator settlement in the web UI is planned; demo endpoints fail closed with HTTP `402` when simulation is disabled.
 3. **Portable Prefill Logprob Purity Fingerprinting (`packages/scorer` + `packages/core`):** Teacher-forced prefill scoring (PyTorch CPU/GPU, remote OpenAI-compatible vLLM `/v1/completions`, or `<50ms` deterministic replay) exposes silent `QUANT_DRIFT` and `MODEL_SWAP`.
 4. **Immutable Hedera HCS & ENSv2 Schema (`@assay/ens-fleet`):** Signed scorecards (RFC 8785 JCS + Ed25519 + EIP-712) publish to Hedera HCS (real SDK when configured; simulated in demo mode). ENSv2 fleet records (`PermissionedRegistry`, `PermissionedResolver`, `ENSIP-25`, `ROLE_SET_TEXT`) are modeled locally with `AssayAgentRegistry.sol` handling on-chain agent registration.
@@ -48,9 +48,9 @@ pnpm run verify:replay
 | Command | Typical Runtime | What It Verifies |
 | :--- | :--- | :--- |
 | `pnpm run verify:replay` | `< 1s` (zero GPU) | RFC 8785 JCS canonicalization, Ed25519 + EIP-712 signatures, logprob verdicts (`CONSISTENT` / `QUANT_DRIFT` / `MODEL_SWAP`), and AIP-3 claims |
-| `pnpm run contracts:test` | `< 1s` | 23 Foundry tests across `AssayArenaTest` (12 tests: commit-reveal, exact bonds, expiry refunds, `MAX_AUDITORS`, post-deadline settle) & `AssayEscrowGuardTest` (11 tests: AccountBlox timelock, cheat freezes, replay/seq guards, registry ownership) |
-| `pnpm test` | `~3s` | Vitest suites across `@assay/core` (28 tests), `@assay/hedera-agent` (7 tests), `@assay/ens-fleet` (2 tests), and `@assay/bloxchain-guard` (5 tests) |
-| `pnpm run scorer:test` | `< 1s` | Python `pytest` suite (`packages/scorer`, 3 tests) for prefill logprob scoring, vLLM offsets & TS parity |
+| `pnpm run contracts:test` | `< 1s` | 24 Foundry tests across `AssayArenaTest` (13 tests: commit-reveal, capped bonds/bounties, zero-winner non-submitter slashing, expiry refunds, `MAX_AUDITORS`, post-deadline settle) & `AssayEscrowGuardTest` (11 tests: AccountBlox timelock, governance-set payout recipient, cheat freezes, replay/seq guards, registry ownership) |
+| `pnpm test` | `~3s` | Vitest suites across `@assay/core` (30 tests), `@assay/hedera-agent` (7 tests), `@assay/ens-fleet` (2 tests), and `@assay/bloxchain-guard` (7 tests) |
+| `pnpm run scorer:test` | `< 1s` | Python `pytest` suite (`packages/scorer`, 4 tests) for prefill logprob scoring, vLLM offsets & exact TS parity |
 | `pnpm run secret:scan` | `< 1s` | Zero leaked secrets, private keys, or internal host paths |
 | `pnpm run build` | `~5s` | Full TypeScript workspace packages + Next.js 15 production app (`pnpm run dev` for local UI) |
 
@@ -68,20 +68,28 @@ Probe any live AntSeed or OpenAI-compatible endpoint directly from the console (
 
 ## Mainnet Deployment (Not Yet Deployed)
 
-Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** and supports **Hedera Mainnet (`hedera:mainnet`)**. **Do not enable live mode on mainnet without configuring persistent KV and non-demo signing keys.**
+Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** (with **Base Sepolia `84532`** supported for rehearsal) and **Hedera Mainnet (`hedera:mainnet`)**. **Do not enable live mode on mainnet without configuring persistent KV, a multisig governance contract, and non-demo signing keys.**
 
 ```bash
 # 1. Deploy AssayAgentRegistry, AssayEscrowGuard, and AssayArena to Base Mainnet (chain 8453)
+#    Use an encrypted Foundry keystore (--account) or hardware wallet (--ledger); never pass raw --private-key flags on CLI.
 EXPECTED_CHAIN_ID=8453 ASSAY_GOVERNANCE_ADDRESS=0xYOUR_MULTISIG ASSAY_AUDITOR_EVM_ADDRESS=0xYOUR_AUDITOR \
-  pnpm run deploy:base -- --private-key $DEPLOYER_KEY
-#    Then open sealed rounds via the operator openRound flow using a random 32-byte salt.
+  pnpm run deploy:base -- --account assay-deployer
+#    Note: On live networks (chainid != 31337), DeployAssay.s.sol requires ASSAY_GOVERNANCE_ADDRESS to have deployed contract code (multisig/smart account) and rejects zero EXPECTED_CHAIN_ID.
+#    Before accepting buyer deposits in AssayEscrowGuard, governance must call setPayoutRecipient(providerEnsNode, recipient).
 
 # 2. Provision Hedera Mainnet HCS Scorecard & P&L topics
 HEDERA_NETWORK=hedera:mainnet HEDERA_ACCOUNT_ID=0.0.XXXX HEDERA_PRIVATE_KEY=0xYOUR_KEY \
   pnpm run bootstrap:live -- --create-topics
 
 # 3. Set required Vercel production env vars, then redeploy:
-#    NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, ASSAY_SIMULATE_X402=0, HEDERA_NETWORK=hedera:mainnet,
-#    ASSAY_HCS_SCORECARD_TOPIC, ASSAY_HCS_PNL_TOPIC, ASSAY_SIGNING_KEY_PEM, ASSAY_EVM_AUDITOR_KEY,
+#    NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, NEXT_PUBLIC_ASSAY_CHAIN_ID=8453, ASSAY_SIMULATE_X402=0,
+#    HEDERA_NETWORK=hedera:mainnet, ASSAY_HCS_SCORECARD_TOPIC, ASSAY_HCS_PNL_TOPIC,
+#    ASSAY_SIGNING_KEY_PEM, ASSAY_EVM_AUDITOR_KEY, ASSAY_MIN_CONFIRMATIONS=3,
 #    and REQUIRED KV_REST_API_URL + KV_REST_API_TOKEN (server fails closed without KV in live mode).
 ```
+
+## Mainnet Security Boundaries & Known Limitations
+
+- **Fixed Default Probe Bank (Design Risk & Mitigation):** The built-in 9-probe bank in `packages/core/src/antseed-aip3.ts` is public. An adversarial endpoint could inspect incoming prompts/parameters (`temperature=0`, `seed=42`) and route known probes to a full-precision model while serving compressed weights to real traffic. Production auditors should supply private rotating probe banks via `--probes-file <path> --sample-probes <n> --probe-seed <int>`. To bound exposure while the default bank remains open, `AssayArena.sol` enforces hard on-chain caps (`MAX_BOND_WEI = 0.001 ether`, `MAX_BOUNTY_WEI = 0.01 ether`).
+- **Operator-Settled Arena Ground Truth:** `AssayArena.settleRound` trusts `governance` to submit the post-deadline ground truth verdict, bounded by a 3-day `SETTLE_GRACE` escape hatch allowing anyone to invoke `refundExpiredRound(roundId)`. Production deployments require a multisig or Bloxchain `AccountBlox` smart account (`governance.code.length > 0`).

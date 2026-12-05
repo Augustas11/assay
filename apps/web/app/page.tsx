@@ -12,11 +12,11 @@ import type { ReplayResult, StateSnapshot } from "../components/types";
 import {
   connectEvmWallet,
   getConfiguredArenaAddress,
+  parseAndHashScorecardInput,
   sendArenaBondTx,
   sendArenaClaimRewardsTx,
   sendArenaOpenRoundTx,
   sendArenaVerdictTx,
-  sha256BrowserHex,
   signArenaRevealMessage,
   waitForWalletTxConfirmation,
 } from "../lib/wallet";
@@ -329,14 +329,7 @@ export default function AssayConsolePage() {
       const chosenVerdict = params.verdict ?? "QUANT_DRIFT";
       if (isLiveRoundActive() && arenaAddress) {
         const rawScorecard = params.scorecardInput?.trim() ?? "";
-        if (!rawScorecard) {
-          throw new Error(
-            "Paste your Assay scorecard JSON or 32-byte 0x scorecardSha256 before submitting on-chain",
-          );
-        }
-        const scorecardSha256 = /^0x[0-9a-fA-F]{64}$/.test(rawScorecard)
-          ? (rawScorecard as `0x${string}`)
-          : await sha256BrowserHex(rawScorecard);
+        const { scorecardSha256 } = await parseAndHashScorecardInput(rawScorecard);
         const signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
         if (!walletAddress) setWalletAddress(signer);
         txHash = await sendArenaVerdictTx({
@@ -453,7 +446,7 @@ export default function AssayConsolePage() {
 
   return (
     <div className="min-h-screen bg-[#1a1a1a] text-[#fbfbfb]">
-      {state && state.runtimeStatus?.mode !== "live" && (
+      {(!state || state.runtimeStatus?.mode !== "live") && (
         <div className="w-full border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-center text-[12px] font-medium text-amber-200">
           SIMULATION MODE — Showing offline fixture data and simulated x402 / HCS / escrow flows. No live payments or on-chain proofs.
         </div>

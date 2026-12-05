@@ -1,4 +1,5 @@
 import {
+  canonicalizeJson,
   encodeClaimRewardsCalldata,
   encodeOpenRoundCalldata,
   encodePostBondCalldata,
@@ -66,34 +67,66 @@ const CHAIN_MAP: Record<number, EvmChainConfig> = {
     nativeName: "Sepolia Ether",
     nativeSymbol: "ETH",
   },
-  1: {
-    chainId: 1,
-    chainHex: "0x1",
-    name: "Ethereum Mainnet",
-    rpcUrl: "https://ethereum-rpc.publicnode.com",
-    explorerUrl: "https://etherscan.io",
-    nativeName: "Ether",
-    nativeSymbol: "ETH",
-  },
-  295: {
-    chainId: 295,
-    chainHex: "0x127",
-    name: "Hedera Mainnet",
-    rpcUrl: "https://mainnet.hashio.io/api",
-    explorerUrl: "https://hashscan.io/mainnet",
-    nativeName: "HBAR",
-    nativeSymbol: "HBAR",
-  },
-  11155111: {
-    chainId: 11155111,
-    chainHex: "0xaa36a7",
-    name: "Sepolia",
-    rpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
-    explorerUrl: "https://sepolia.etherscan.io",
-    nativeName: "Sepolia Ether",
-    nativeSymbol: "ETH",
-  },
 };
+
+const VALID_VERDICTS = new Set(["CONSISTENT", "QUANT_DRIFT", "MODEL_SWAP"]);
+
+/** Parse pasted CLI envelope JSON, bare scorecard JSON, or 32-byte 0x hash and compute RFC 8785 JCS SHA-256 matching CLI. */
+export async function parseAndHashScorecardInput(
+  rawInput: string,
+): Promise<{ scorecardSha256: `0x${string}` }> {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error(
+      "Paste your Assay scorecard JSON or 32-byte 0x scorecardSha256 before submitting on-chain",
+    );
+  }
+  if (/^0x[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return { scorecardSha256: trimmed as `0x${string}` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error(
+      "Scorecard input must be valid JSON (from Assay CLI --out/--json) or a 32-byte 0x... SHA-256 hex digest",
+    );
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Scorecard JSON must be an object");
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const scorecard =
+    obj.scorecard && typeof obj.scorecard === "object" && !Array.isArray(obj.scorecard)
+      ? (obj.scorecard as Record<string, unknown>)
+      : obj;
+
+  if (
+    typeof scorecard.providerEns !== "string" ||
+    !scorecard.providerEns.trim() ||
+    typeof scorecard.claimedModelId !== "string" ||
+    !scorecard.claimedModelId.trim() ||
+    typeof scorecard.verdict !== "string" ||
+    !VALID_VERDICTS.has(scorecard.verdict)
+  ) {
+    throw new Error(
+      "JSON does not look like a valid Assay scorecard (expected providerEns, claimedModelId, and verdict)",
+    );
+  }
+
+  const recomputed = await sha256BrowserHex(canonicalizeJson(scorecard));
+  if (typeof obj.scorecardSha256 === "string" && obj.scorecardSha256.trim()) {
+    if (obj.scorecardSha256.trim().toLowerCase() !== recomputed.toLowerCase()) {
+      throw new Error(
+        `Embedded scorecardSha256 (${obj.scorecardSha256}) does not match canonicalized scorecard digest (${recomputed})`,
+      );
+    }
+  }
+  return { scorecardSha256: recomputed };
+}
 
 interface Eip1193Provider {
   request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
@@ -197,6 +230,33 @@ export async function connectEvmWallet(chainIdOverride?: number): Promise<`0x${s
   return address as `0x${string}`;
 }
 
+async function verifyWalletReadyForArena(
+  provider: Eip1193Provider,
+  cfg: EvmChainConfig,
+  arenaAddress: `0x${string}`,
+): Promise<void> {
+  await ensureChain(provider, cfg);
+  const activeHex = String(
+    (await provider.request({ method: "eth_chainId" })) ?? "",
+  ).toLowerCase();
+  if (activeHex !== cfg.chainHex.toLowerCase()) {
+    throw new Error(
+      `Wallet is connected to chain ${activeHex || "unknown"}; expected ${cfg.name} (${cfg.chainHex})`,
+    );
+  }
+  const code = String(
+    (await provider.request({
+      method: "eth_getCode",
+      params: [arenaAddress, "latest"],
+    })) ?? "0x",
+  ).toLowerCase();
+  if (!code || code === "0x" || code === "0x0") {
+    throw new Error(
+      `No contract code deployed at AssayArena address ${arenaAddress} on ${cfg.name}`,
+    );
+  }
+}
+
 /** Broadcast `AssayArena.openRound(...)` on-chain with bounty ETH and return txHash. */
 export async function sendArenaOpenRoundTx(params: {
   arenaAddress: `0x${string}`;
@@ -210,7 +270,8 @@ export async function sendArenaOpenRoundTx(params: {
 }): Promise<string> {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
-  await ensureChain(provider, getChainConfig(params.chainId));
+  const cfg = getChainConfig(params.chainId);
+  await verifyWalletReadyForArena(provider, cfg, params.arenaAddress);
   const data = encodeBrowserOpenRoundCalldata({
     targetCommitment: params.targetCommitment,
     claimedModelId: params.claimedModelId,
@@ -223,6 +284,7 @@ export async function sendArenaOpenRoundTx(params: {
       {
         from: params.from,
         to: params.arenaAddress,
+        chainId: cfg.chainHex,
         value: etherStringToWeiHex(params.bountyEth),
         data,
       },
@@ -240,7 +302,8 @@ export async function sendArenaBondTx(params: {
 }): Promise<string> {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
-  await ensureChain(provider, getChainConfig(params.chainId));
+  const cfg = getChainConfig(params.chainId);
+  await verifyWalletReadyForArena(provider, cfg, params.arenaAddress);
   const data = encodePostBondCalldata(params.roundId);
   return (await provider.request({
     method: "eth_sendTransaction",
@@ -248,6 +311,7 @@ export async function sendArenaBondTx(params: {
       {
         from: params.from,
         to: params.arenaAddress,
+        chainId: cfg.chainHex,
         value: etherStringToWeiHex(params.bondEth),
         data,
       },
@@ -267,7 +331,8 @@ export async function sendArenaVerdictTx(params: {
 }): Promise<string> {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
-  await ensureChain(provider, getChainConfig(params.chainId));
+  const cfg = getChainConfig(params.chainId);
+  await verifyWalletReadyForArena(provider, cfg, params.arenaAddress);
   const data = encodeSubmitVerdictCalldata(params);
   return (await provider.request({
     method: "eth_sendTransaction",
@@ -275,6 +340,7 @@ export async function sendArenaVerdictTx(params: {
       {
         from: params.from,
         to: params.arenaAddress,
+        chainId: cfg.chainHex,
         data,
       },
     ],
@@ -294,7 +360,8 @@ export async function sendArenaSettleRoundTx(params: {
 }): Promise<string> {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
-  await ensureChain(provider, getChainConfig(params.chainId));
+  const cfg = getChainConfig(params.chainId);
+  await verifyWalletReadyForArena(provider, cfg, params.arenaAddress);
   const data = encodeSettleRoundCalldata({
     roundId: params.roundId,
     groundTruthVerdict: params.groundTruthVerdictCode,
@@ -308,6 +375,7 @@ export async function sendArenaSettleRoundTx(params: {
       {
         from: params.from,
         to: params.arenaAddress,
+        chainId: cfg.chainHex,
         data,
       },
     ],
@@ -337,13 +405,15 @@ export async function sendArenaClaimRewardsTx(params: {
 }): Promise<string> {
   const provider = getEthereumProvider();
   if (!provider) throw new Error("Browser wallet disconnected");
-  await ensureChain(provider, getChainConfig(params.chainId));
+  const cfg = getChainConfig(params.chainId);
+  await verifyWalletReadyForArena(provider, cfg, params.arenaAddress);
   return (await provider.request({
     method: "eth_sendTransaction",
     params: [
       {
         from: params.from,
         to: params.arenaAddress,
+        chainId: cfg.chainHex,
         data: encodeClaimRewardsCalldata(),
       },
     ],

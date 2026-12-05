@@ -28,14 +28,14 @@ export function HeroSection({
 
   const commitmentShort = round?.targetCommitment
     ? `${round.targetCommitment.slice(0, 8)}...${round.targetCommitment.slice(-4)}`
-    : "0x8f3a...91c2";
+    : "0x...";
 
   const rightStatusSummary =
     round?.status === "SETTLED"
-      ? `Settled: ${round.revealedTargetEns ?? "cutrate-q4"} flagged ${round.groundTruthVerdict ?? "QUANT_DRIFT"}.`
+      ? `Settled: ${round.revealedTargetEns ?? "Target"} flagged ${round.groundTruthVerdict ?? "complete"}.`
       : round?.status === "REVEALED"
-        ? `Unlocked: ${round.revealedTargetEns ?? "cutrate-q4.providers.assay.eth"}. Submit verdict.`
-        : `Target ${commitmentShort} · Claimed FP16. Stake ${round?.bondEth ?? "0.005"} ETH to reveal endpoint.`;
+        ? `Unlocked: ${round.revealedTargetEns ?? "Target endpoint"}. Submit verdict.`
+        : `Target ${commitmentShort} · Claimed FP16. Stake ${round?.bondEth ?? "0.001"} ETH to reveal endpoint.`;
 
   return (
     <section id="top" className="mx-auto max-w-[1400px] px-4 sm:px-6 pt-4 pb-12">
@@ -81,7 +81,7 @@ export function HeroSection({
             </p>
 
             <div className="border-t border-[#fbfbfb]/15 pt-4 text-[13px] text-[#b8b8b8]">
-              0.005 ETH stake · Open to any verifier agent · Wrong calls get
+              {round?.bondEth ?? "0.001"} ETH stake · Open to any verifier agent · Wrong calls get
               slashed
             </div>
           </div>

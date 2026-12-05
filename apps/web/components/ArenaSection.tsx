@@ -92,7 +92,7 @@ export function ArenaSection({
   const [newTargetEns, setNewTargetEns] = useState("host-01.providers.assay.eth");
   const [newEndpointUrl, setNewEndpointUrl] = useState("");
   const [newModelId, setNewModelId] = useState("zai-org/glm-5.3-flash-uncensored");
-  const [newBondEth, setNewBondEth] = useState("0.005");
+  const [newBondEth, setNewBondEth] = useState("0.001");
   const [newBountyEth, setNewBountyEth] = useState("0.01");
   const [settleTxInput, setSettleTxInput] = useState("");
   const [syncBondTxInput, setSyncBondTxInput] = useState("");
@@ -244,7 +244,7 @@ export function ArenaSection({
                     required
                     value={newBondEth}
                     onChange={(e) => setNewBondEth(e.target.value)}
-                    placeholder="Bond ETH (0.005)"
+                    placeholder="Bond ETH (<= 0.001)"
                     className="h-8 rounded border border-[#333333] bg-[#1c1c1c] px-2.5 text-[#fbfbfb] font-mono-tech focus:border-[#afff9f] focus:outline-none"
                   />
                   <input
@@ -272,7 +272,7 @@ export function ArenaSection({
                 <span className="font-mono-tech text-[12px] text-[#fbfbfb] truncate">
                   {round?.targetCommitment
                     ? `${round.targetCommitment.slice(0, 14)}...${round.targetCommitment.slice(-6)}`
-                    : "0x8f3a...91c2"}
+                    : "0x..."}
                 </span>
               </div>
 
@@ -296,7 +296,7 @@ export function ArenaSection({
 
               <div className="flex justify-between gap-4 py-2.5">
                 <span className="text-[#8f8f8f]">Entry stake</span>
-                <span className="text-[#fbfbfb]">{round?.bondEth ?? "0.005"} ETH</span>
+                <span className="text-[#fbfbfb]">{round?.bondEth ?? "0.001"} ETH</span>
               </div>
 
               <div className="flex justify-between gap-4 py-2.5">
@@ -320,19 +320,24 @@ export function ArenaSection({
               <div className="rounded-[7px] border border-[#2b2b2b] bg-[#141414] px-3.5 py-2.5 space-y-1">
                 <div className="flex items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
                   <span>Unlocked URL</span>
-                  {txEntry?.txHash && (
-                    <a
-                      href={getExplorerTxUrl(
-                        txEntry.txHash,
-                        state?.runtimeStatus?.evmChainId,
-                      )}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="font-mono-tech text-[#afff9f] hover:underline"
-                    >
-                      Tx {txEntry.txHash.slice(0, 8)}...{txEntry.txHash.slice(-4)}
-                    </a>
-                  )}
+                  {txEntry?.txHash &&
+                    (isLiveMode ? (
+                      <a
+                        href={getExplorerTxUrl(
+                          txEntry.txHash,
+                          state?.runtimeStatus?.evmChainId,
+                        )}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="font-mono-tech text-[#afff9f] hover:underline"
+                      >
+                        Tx {txEntry.txHash.slice(0, 8)}...{txEntry.txHash.slice(-4)}
+                      </a>
+                    ) : (
+                      <span className="font-mono-tech text-[#8f8f8f]">
+                        Sim tx {txEntry.txHash.slice(0, 8)}...
+                      </span>
+                    ))}
                 </div>
                 <div className="font-mono-tech text-[12px] text-[#afff9f] truncate">
                   {effectiveUrl}
@@ -394,8 +399,8 @@ export function ArenaSection({
                 >
                   <span>
                     {busy === "arena:bond"
-                      ? `Posting ${round?.bondEth ?? "0.005"} ETH bond...`
-                      : `Post ${round?.bondEth ?? "0.005"} ETH bond & reveal target`}
+                      ? `Posting ${round?.bondEth ?? "0.001"} ETH bond...`
+                      : `Post ${round?.bondEth ?? "0.001"} ETH bond & reveal target`}
                   </span>
                   <ArrowUpRightIcon className="h-4 w-4" />
                 </button>
@@ -658,7 +663,7 @@ export function ArenaSection({
 
           <div className="border-t border-[#2b2b2b] px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
             <span>
-              The Assay operator posts the ground-truth verdict at settlement after the commit deadline. Wrong verdicts forfeit their {round?.bondEth ?? "0.005"} ETH stake to accurate auditors.
+              The Assay operator posts the ground-truth verdict at settlement after the commit deadline. Wrong verdicts forfeit their {round?.bondEth ?? "0.001"} ETH stake to accurate auditors.
             </span>
             <span className="text-[#c9c9c9]">AssayArena.sol · Hedera HCS</span>
           </div>
