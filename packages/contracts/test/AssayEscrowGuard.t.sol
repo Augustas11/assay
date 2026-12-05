@@ -294,4 +294,48 @@ contract AssayEscrowGuardTest {
         guard.updateAuditorSigner(newSigner);
         require(guard.auditorSigner() == newSigner, "Signer should rotate");
     }
+
+    function test_AttestationReplayAndStaleHcsSeqRevert() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 1 ether}(CHEATER_NODE, cheaterHost);
+
+        AssayEscrowGuard.AssayAttestation memory att10 = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: CHEATER_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x1111)),
+            top1RateBps: 1200,
+            meanLogprobScaled: -14500,
+            verdict: 3,
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 10,
+            scorecardSha256: keccak256("scorecard-seq-10"),
+            windowEnd: uint64(block.timestamp)
+        });
+        bytes memory sig10 = _sign(att10);
+        guard.freezeAndOpenDispute(att10, sig10);
+
+        // Exact attestation replay reverts
+        vm.expectRevert(bytes("Attestation already used"));
+        guard.freezeAndOpenDispute(att10, sig10);
+
+        // Re-resolve and verify older/equal hcsSeq cannot replay freeze
+        vm.prank(governance);
+        guard.resolveDisputeRefund(CHEATER_NODE, buyerTreasury);
+
+        AssayEscrowGuard.AssayAttestation memory olderAtt = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: CHEATER_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x1111)),
+            top1RateBps: 1200,
+            meanLogprobScaled: -14500,
+            verdict: 2,
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 10,
+            scorecardSha256: keccak256("scorecard-seq-10-other"),
+            windowEnd: uint64(block.timestamp)
+        });
+        bytes memory olderSig = _sign(olderAtt);
+        vm.expectRevert(bytes("Stale HCS sequence"));
+        guard.freezeAndOpenDispute(olderAtt, olderSig);
+    }
 }

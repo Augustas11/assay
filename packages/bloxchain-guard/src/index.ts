@@ -5,13 +5,14 @@ import {
 import {
   createPublicClient,
   decodeEventLog,
+  encodeAbiParameters,
   encodeFunctionData,
-  encodePacked,
   formatEther,
   http,
   isAddress,
   keccak256,
   parseAbi,
+  parseAbiParameters,
   verifyMessage,
 } from "viem";
 
@@ -67,14 +68,18 @@ export interface OnChainArenaRoundSummary {
   bondedCount: number;
 }
 
-/** Match `AssayArena.sol`: `keccak256(abi.encodePacked(targetEns, endpointUrl, revealSalt))`. */
+/** Match `AssayArena.sol`: `keccak256(abi.encode(targetEns, endpointUrl, revealSalt))`. */
 export function computeArenaTargetCommitment(
   targetEns: string,
   endpointUrl: string,
   saltHex: `0x${string}`,
 ): `0x${string}` {
   return keccak256(
-    encodePacked(["string", "string", "bytes32"], [targetEns, endpointUrl, saltHex]),
+    encodeAbiParameters(parseAbiParameters("string, string, bytes32"), [
+      targetEns,
+      endpointUrl,
+      saltHex,
+    ]),
   );
 }
 

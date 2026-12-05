@@ -48,6 +48,8 @@ contract AssayEscrowGuard {
 
     mapping(bytes32 => ProviderEscrow) public escrows;
     mapping(bytes32 => mapping(address => uint256)) public depositorBalances;
+    mapping(bytes32 => bool) public usedAttestations;
+    mapping(bytes32 => uint64) public lastAttestationSeq;
 
     event EscrowDeposited(bytes32 indexed providerEnsNode, address indexed recipient, uint256 amountWei);
     event SettlementQueued(bytes32 indexed providerEnsNode, uint256 amountWei, uint64 releaseAfter);
@@ -145,6 +147,14 @@ contract AssayEscrowGuard {
         require(attestation.verdict == VERDICT_CONSISTENT, "Verdict not CONSISTENT");
         require(block.timestamp <= attestation.windowEnd + maxFreshness, "Attestation stale");
         require(_verifySignature(attestation, signature) == auditorSigner, "Invalid auditor sig");
+        bytes32 digest = hashAttestation(attestation);
+        require(!usedAttestations[digest], "Attestation already used");
+        require(
+            attestation.hcsSeq > lastAttestationSeq[attestation.providerEnsNode],
+            "Stale HCS sequence"
+        );
+        usedAttestations[digest] = true;
+        lastAttestationSeq[attestation.providerEnsNode] = attestation.hcsSeq;
 
         uint256 payout = e.queuedSettlementWei;
         e.queuedSettlementWei = 0;
@@ -169,6 +179,14 @@ contract AssayEscrowGuard {
         );
         require(block.timestamp <= attestation.windowEnd + maxFreshness, "Attestation stale");
         require(_verifySignature(attestation, signature) == auditorSigner, "Invalid auditor sig");
+        bytes32 digest = hashAttestation(attestation);
+        require(!usedAttestations[digest], "Attestation already used");
+        require(
+            attestation.hcsSeq > lastAttestationSeq[attestation.providerEnsNode],
+            "Stale HCS sequence"
+        );
+        usedAttestations[digest] = true;
+        lastAttestationSeq[attestation.providerEnsNode] = attestation.hcsSeq;
 
         ProviderEscrow storage e = escrows[attestation.providerEnsNode];
         e.frozen = true;

@@ -10,6 +10,7 @@ contract AssayArena {
     uint8 public constant VERDICT_QUANT_DRIFT = 2;
     uint8 public constant VERDICT_MODEL_SWAP = 3;
     uint64 public constant SETTLE_GRACE = 3 days;
+    uint256 public constant MAX_AUDITORS = 128;
 
     struct AuditRound {
         uint256 roundId;
@@ -133,7 +134,8 @@ contract AssayArena {
 
         AuditorSubmission storage sub = submissions[roundId][msg.sender];
         require(!sub.bonded, "Already bonded");
-        require(msg.value >= r.bondWei, "Insufficient bond");
+        require(r.bondedAuditors.length < MAX_AUDITORS, "Round full");
+        require(msg.value == r.bondWei, "Exact bond required");
 
         sub.bonded = true;
         sub.bondDeposited = msg.value;
@@ -180,33 +182,48 @@ contract AssayArena {
         AuditRound storage r = rounds[roundId];
         require(r.roundId != 0, "Unknown round");
         require(!r.settled, "Round settled");
+        require(block.timestamp > r.commitDeadline, "Commit window active");
         require(
             groundTruthVerdict >= VERDICT_CONSISTENT && groundTruthVerdict <= VERDICT_MODEL_SWAP,
             "Invalid ground truth"
         );
         require(
-            keccak256(abi.encodePacked(revealedTargetEns, revealedEndpoint, revealSalt)) ==
+            keccak256(abi.encode(revealedTargetEns, revealedEndpoint, revealSalt)) ==
                 r.targetCommitment,
             "Commitment mismatch"
         );
 
-        (uint256 winnerCount, uint256 slashedCount, uint256 slashedPool) = _tallySubmissions(
-            roundId,
-            r.bondedAuditors,
-            groundTruthVerdict
-        );
+        uint256 winnerCount = _countWinners(roundId, r.bondedAuditors, groundTruthVerdict);
+        uint256 slashedCount = 0;
 
-        uint256 totalDistributable = r.bountyPoolWei + slashedPool;
         if (winnerCount > 0) {
+            uint256 slashedPool;
+            (slashedCount, slashedPool) = _tallySlashes(
+                roundId,
+                r.bondedAuditors,
+                groundTruthVerdict
+            );
             _distributeWinnerRewards(
                 roundId,
                 r.bondedAuditors,
                 groundTruthVerdict,
-                totalDistributable,
+                r.bountyPoolWei + slashedPool,
                 winnerCount
             );
-        } else if (totalDistributable > 0) {
-            claimableRewards[governance] += totalDistributable;
+        } else {
+            uint256 len = r.bondedAuditors.length;
+            for (uint256 i = 0; i < len; i++) {
+                address auditor = r.bondedAuditors[i];
+                AuditorSubmission storage sub = submissions[roundId][auditor];
+                if (sub.bonded && sub.bondDeposited > 0) {
+                    uint256 deposit = sub.bondDeposited;
+                    sub.bondDeposited = 0;
+                    claimableRewards[auditor] += deposit;
+                }
+            }
+            if (r.bountyPoolWei > 0) {
+                claimableRewards[r.opener] += r.bountyPoolWei;
+            }
         }
 
         r.settled = true;
@@ -254,17 +271,30 @@ contract AssayArena {
         emit GovernanceTransferred(prev, governance);
     }
 
-    function _tallySubmissions(
+    function _countWinners(
         uint256 roundId,
         address[] storage auditors,
         uint8 groundTruthVerdict
-    ) internal returns (uint256 winnerCount, uint256 slashedCount, uint256 slashedPool) {
+    ) internal view returns (uint256 winnerCount) {
+        uint256 len = auditors.length;
+        for (uint256 i = 0; i < len; i++) {
+            AuditorSubmission storage sub = submissions[roundId][auditors[i]];
+            if (sub.submitted && sub.verdict == groundTruthVerdict) {
+                winnerCount += 1;
+            }
+        }
+    }
+
+    function _tallySlashes(
+        uint256 roundId,
+        address[] storage auditors,
+        uint8 groundTruthVerdict
+    ) internal returns (uint256 slashedCount, uint256 slashedPool) {
         uint256 len = auditors.length;
         for (uint256 i = 0; i < len; i++) {
             address auditor = auditors[i];
             AuditorSubmission storage sub = submissions[roundId][auditor];
             if (sub.submitted && sub.verdict == groundTruthVerdict) {
-                winnerCount += 1;
                 leaderboardStats[auditor].accurateVerdicts += 1;
             } else {
                 sub.slashed = true;

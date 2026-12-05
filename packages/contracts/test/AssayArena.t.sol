@@ -34,7 +34,7 @@ contract AssayArenaTest {
     }
 
     function _openDefaultRound() internal returns (uint256) {
-        bytes32 commitment = keccak256(abi.encodePacked(REVEALED_ENS, REVEALED_URL, REVEAL_SALT));
+        bytes32 commitment = keccak256(abi.encode(REVEALED_ENS, REVEALED_URL, REVEAL_SALT));
         vm.prank(governance);
         return arena.openRound{value: 0.1 ether}(
             commitment,
@@ -93,6 +93,7 @@ contract AssayArenaTest {
         vm.prank(rubberstampBot);
         arena.submitVerdict(roundId, 1, keccak256("s3"), "byo-trivia-only");
 
+        vm.warp(block.timestamp + 1 hours + 1);
         vm.prank(governance);
         arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
 
@@ -131,17 +132,22 @@ contract AssayArenaTest {
         vm.prank(agentOne);
         arena.postBondToEnter{value: 0.005 ether}(roundId);
 
+        vm.warp(block.timestamp + 1 hours + 1);
         vm.prank(governance);
         vm.expectRevert(bytes("Commitment mismatch"));
         arena.settleRound(roundId, 2, "wrong.providers.assay.eth", REVEALED_URL, REVEAL_SALT);
     }
 
-    function test_InsufficientBondReverts() public {
+    function test_ExactBondEnforcedOnUnderpayAndOverpay() public {
         uint256 roundId = _openDefaultRound();
 
         vm.prank(agentOne);
-        vm.expectRevert(bytes("Insufficient bond"));
+        vm.expectRevert(bytes("Exact bond required"));
         arena.postBondToEnter{value: 0.001 ether}(roundId);
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Exact bond required"));
+        arena.postBondToEnter{value: 0.01 ether}(roundId);
     }
 
     function test_DuplicateBondAndDuplicateSubmissionRevert() public {
@@ -182,21 +188,46 @@ contract AssayArenaTest {
         arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
     }
 
-    function test_ZeroWinnersRoutesPoolToGovernanceAndSlashesNonSubmitter() public {
+    function test_ZeroWinnersRefundsBondsAndBountyInsteadOfSweeping() public {
         uint256 roundId = _openDefaultRound();
 
         vm.prank(rubberstampBot);
         arena.postBondToEnter{value: 0.005 ether}(roundId);
 
+        vm.warp(block.timestamp + 1 hours + 1);
         vm.prank(governance);
         arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
 
         require(
-            arena.claimableRewards(governance) == 0.1 ether + 0.005 ether,
-            "Governance should reclaim bounty and slashed bond"
+            arena.claimableRewards(rubberstampBot) == 0.005 ether,
+            "Auditor bond must refund when zero winners"
         );
-        (, , uint32 slashedCount, ) = arena.leaderboardStats(rubberstampBot);
-        require(slashedCount == 1, "Non-submitter should be slashed");
+        require(
+            arena.claimableRewards(governance) == 0.1 ether,
+            "Only opener bounty returns to opener on zero winners"
+        );
+    }
+
+    function test_EarlySettleBeforeDeadlineRevertsAndMaxAuditorsEnforced() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(governance);
+        vm.expectRevert(bytes("Commit window active"));
+        arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
+
+        uint256 cap = arena.MAX_AUDITORS();
+        for (uint256 i = 0; i < cap; i++) {
+            address auditor = address(uint160(0x10000 + i));
+            vm.deal(auditor, 1 ether);
+            vm.prank(auditor);
+            arena.postBondToEnter{value: 0.005 ether}(roundId);
+        }
+
+        address extra = address(uint160(0x20000));
+        vm.deal(extra, 1 ether);
+        vm.prank(extra);
+        vm.expectRevert(bytes("Round full"));
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
     }
 
     function test_RefundExpiredRoundReturnsBondsAndBountyPermissionlessly() public {
