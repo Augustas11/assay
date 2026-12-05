@@ -1,6 +1,10 @@
 import httpx
 
-from assay_scorer.prefill import PrefillScorer, score_evidence_bundle
+from assay_scorer.prefill import (
+    PrefillScorer,
+    parse_completion_echo_logprobs,
+    score_evidence_bundle,
+)
 
 CALIBRATION = {
     "greedy": {
@@ -174,3 +178,44 @@ def test_openai_vllm_backend_parsing():
     assert traces[0]["token"] == "safe"
     assert traces[0]["top1Match"] is True
     assert traces[1]["chosenLogprob"] == -0.08
+
+
+def test_prefill_ts_python_parity_fixture():
+    import json
+    from pathlib import Path
+
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "core"
+        / "test"
+        / "fixtures"
+        / "prefill-parity.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    lp_block = fixture["payload"]["choices"][0]["logprobs"]
+    traces = parse_completion_echo_logprobs(lp_block, fixture["promptPrefixLength"])
+
+    assert len(traces) == 64
+    assert [t["position"] for t in traces] == list(range(64))
+    assert sum(1 for t in traces if t["top1Match"]) == 62
+    assert traces[4]["token"] == "w5" and traces[4]["top1Match"] is True and traces[4]["margin"] == 0.0
+    assert traces[5]["token"] == "w6" and traces[5]["top1Match"] is False and traces[5]["margin"] == 0.0
+    assert traces[7]["token"] == "w8" and traces[7]["top1Match"] is True and traces[7]["margin"] == 0.0
+    assert (
+        traces[9]["token"] == "w10"
+        and traces[9]["top1Token"] == "alt"
+        and traces[9]["top1Match"] is False
+        and traces[9]["margin"] == 0.0
+    )
+    assert (
+        traces[10]["token"] == "w11"
+        and traces[10]["top1Token"] == "w11"
+        and traces[10]["top1Match"] is True
+        and traces[10]["margin"] == 0.0
+    )
+    assert (
+        traces[18]["token"] == "w20"
+        and traces[18]["top1Token"] == "w20"
+        and traces[18]["top1Match"] is True
+        and traces[18]["margin"] == 0.0
+    )

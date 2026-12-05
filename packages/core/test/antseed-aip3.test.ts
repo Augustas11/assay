@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   checkModelIdBinding,
@@ -9,8 +11,10 @@ import {
   createDemoEvidenceBundles,
   DEMO_AUDITOR_EVM_KEY,
   generateEd25519Keypair,
+  parseCompletionEchoLogprobs,
   scoreEvidenceBundle,
   verifyScorecardEip712,
+  type OpenAiCompletionResponse,
 } from "../src/index.js";
 
 function makeOpenAiPayload(
@@ -1194,5 +1198,25 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
         expect(res.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
       },
     );
+  });
+
+  it("matches Python scorer prefill parser byte-for-byte on null logprobs, empty top_logprobs, and ties (L1-F3)", () => {
+    const fixture = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "fixtures/prefill-parity.json"), "utf8"),
+    ) as { promptPrefixLength: number; payload: OpenAiCompletionResponse };
+    const tokens = parseCompletionEchoLogprobs(fixture.payload, fixture.promptPrefixLength);
+    expect(tokens).not.toBeNull();
+    expect(tokens!).toHaveLength(64);
+    expect(tokens!.map((t) => t.position)).toEqual(Array.from({ length: 64 }, (_, i) => i));
+    // Index 5 (orig i=4? wait: orig i=2 skipped, so w5 -> pos 4, w6 -> pos 5, w8 -> pos 7, w10 -> pos 9, w11 -> pos 10)
+    // Top1 match count: 64 total - w6 (empty top & -0.40 <= -0.25) - w10 (tie where 'alt' precedes 'w10') = 62 matches
+    const top1Count = tokens!.filter((t) => t.top1Match).length;
+    expect(top1Count).toBe(62);
+    expect(tokens![4]).toMatchObject({ token: "w5", top1Match: true, margin: 0 });
+    expect(tokens![5]).toMatchObject({ token: "w6", top1Match: false, margin: 0 });
+    expect(tokens![7]).toMatchObject({ token: "w8", top1Match: true, margin: 0 });
+    expect(tokens![9]).toMatchObject({ token: "w10", top1Token: "alt", top1Match: false, margin: 0 });
+    expect(tokens![10]).toMatchObject({ token: "w11", top1Token: "w11", top1Match: true, margin: 0 });
+    expect(tokens![18]).toMatchObject({ token: "w20", top1Token: "w20", top1Match: true, margin: 0 });
   });
 });

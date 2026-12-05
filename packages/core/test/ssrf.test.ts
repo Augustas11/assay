@@ -24,6 +24,10 @@ describe("@assay/core SSRF guards", () => {
       "fd12:3456::1",
       "64:ff9b::7f00:1",
       "64:ff9b::169.254.169.254",
+      "2002:7f00:1::1",
+      "2002:a9fe:a9fe::1",
+      "::ffff:0:127.0.0.1",
+      "::ffff:0:169.254.169.254",
     ];
     for (const ip of blockedIps) {
       expect(isPrivateOrReservedIp(ip), `Expected blocked IP: ${ip}`).toBe(true);

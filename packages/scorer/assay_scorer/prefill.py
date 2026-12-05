@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
 import math
 from statistics import median
 from typing import Any, Literal
@@ -7,6 +8,95 @@ from typing import Any, Literal
 import httpx
 
 BackendKind = Literal["replay", "pytorch", "openai_vllm"]
+MAX_PREFILL_TOKENS_PER_PROBE = 64
+
+
+def _round4_half_up(val: float) -> float:
+    rounded = float(Decimal(str(float(val))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+    return 0.0 if rounded == 0.0 else rounded
+
+
+def parse_completion_echo_logprobs(
+    lp_block: dict[str, Any] | None,
+    prompt_prefix_length: int,
+    max_tokens: int = MAX_PREFILL_TOKENS_PER_PROBE,
+) -> list[dict[str, Any]]:
+    """Parse OpenAI/vLLM completion echo logprobs with exact @assay/core TS parity."""
+    if not isinstance(lp_block, dict):
+        return []
+    tokens = lp_block.get("tokens")
+    if not isinstance(tokens, list) or len(tokens) == 0:
+        return []
+    token_logprobs = lp_block.get("token_logprobs")
+    if not isinstance(token_logprobs, list):
+        token_logprobs = []
+    top_logprobs = lp_block.get("top_logprobs")
+    if not isinstance(top_logprobs, list):
+        top_logprobs = []
+    offsets = lp_block.get("text_offset")
+    if not isinstance(offsets, list) or len(offsets) < len(tokens):
+        raise ValueError("vLLM completions response missing logprobs.text_offset")
+
+    traces: list[dict[str, Any]] = []
+    for idx in range(len(tokens)):
+        if len(traces) >= max_tokens:
+            break
+        if offsets[idx] < prompt_prefix_length:
+            continue
+        chosen_raw = token_logprobs[idx] if idx < len(token_logprobs) else None
+        if (
+            chosen_raw is None
+            or isinstance(chosen_raw, bool)
+            or not isinstance(chosen_raw, (int, float))
+            or not math.isfinite(float(chosen_raw))
+        ):
+            continue
+        chosen_lp = float(chosen_raw)
+        tok_raw = tokens[idx]
+        tok_str = str(tok_raw) if tok_raw is not None else ""
+
+        top_raw = top_logprobs[idx] if idx < len(top_logprobs) else None
+        sorted_top: list[tuple[str, float]] = []
+        if isinstance(top_raw, dict):
+            sorted_top = sorted(
+                (
+                    (str(k), float(v))
+                    for k, v in top_raw.items()
+                    if not isinstance(v, bool)
+                    and isinstance(v, (int, float))
+                    and math.isfinite(float(v))
+                ),
+                key=lambda kv: kv[1],
+                reverse=True,
+            )
+
+        if sorted_top:
+            top1_tok, top1_lp = sorted_top[0]
+            top1_match = tok_str == top1_tok
+            if top1_match and len(sorted_top) > 1:
+                margin = chosen_lp - sorted_top[1][1]
+            elif not top1_match:
+                margin = chosen_lp - top1_lp
+            else:
+                margin = 0.0
+        else:
+            top1_tok = tok_str
+            top1_lp = chosen_lp
+            top1_match = chosen_lp > -0.25
+            margin = 0.0
+
+        traces.append(
+            {
+                "position": len(traces),
+                "token": tok_str,
+                "chosenLogprob": _round4_half_up(chosen_lp),
+                "top1Token": top1_tok,
+                "top1Logprob": _round4_half_up(top1_lp),
+                "top1Match": bool(top1_match),
+                "margin": _round4_half_up(margin),
+            }
+        )
+    return traces
 
 
 def _round6(val: float) -> float:
@@ -226,43 +316,7 @@ class PrefillScorer:
 
         choice = data["choices"][0]
         lp_block = choice["logprobs"]
-        tokens: list[str] = lp_block["tokens"]
-        token_logprobs: list[float | None] = lp_block["token_logprobs"]
-        top_logprobs: list[dict[str, float] | None] = lp_block["top_logprobs"]
-        offsets: list[int] | None = lp_block.get("text_offset")
-        if not isinstance(offsets, list) or len(offsets) < len(tokens):
-            raise ValueError("vLLM completions response missing logprobs.text_offset")
-
-        start_idx = next(
-            (i for i, offset in enumerate(offsets) if offset >= len(prompt_prefix)),
-            len(tokens),
-        )
-
-        traces: list[dict[str, Any]] = []
-        for pos, idx in enumerate(range(start_idx, min(len(tokens), start_idx + 64))):
-            chosen_lp = token_logprobs[idx]
-            tops = top_logprobs[idx]
-            if chosen_lp is None or not tops:
-                continue
-            ranked = sorted(tops.items(), key=lambda kv: kv[1], reverse=True)
-            top1_tok, top1_lp = ranked[0]
-            second_lp = ranked[1][1] if len(ranked) > 1 else top1_lp
-            tok_str = tokens[idx]
-            top1_match = tok_str == top1_tok or math.isclose(chosen_lp, top1_lp, abs_tol=1e-6)
-            margin = (top1_lp - second_lp) if top1_match else (chosen_lp - top1_lp)
-
-            traces.append(
-                {
-                    "position": pos,
-                    "token": tok_str,
-                    "chosenLogprob": round(float(chosen_lp), 4),
-                    "top1Token": top1_tok,
-                    "top1Logprob": round(float(top1_lp), 4),
-                    "top1Match": bool(top1_match),
-                    "margin": round(float(margin), 4),
-                }
-            )
-        return traces
+        return parse_completion_echo_logprobs(lp_block, len(prompt_prefix))
 
     def score_bundle(self, bundle: dict[str, Any]) -> dict[str, Any]:
         if self.backend == "replay":

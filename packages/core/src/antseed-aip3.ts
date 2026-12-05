@@ -247,7 +247,7 @@ interface OpenAiChatResponse {
   }>;
 }
 
-interface OpenAiCompletionResponse {
+export interface OpenAiCompletionResponse {
   model?: string;
   error?: { message?: string; type?: string; code?: string | number } | string;
   choices?: Array<{
@@ -764,7 +764,7 @@ function hasPaddingOrPromptCopy(prompt: string, response: string): boolean {
   return false;
 }
 
-function parseCompletionEchoLogprobs(
+export function parseCompletionEchoLogprobs(
   payload: OpenAiCompletionResponse,
   promptPrefixLength: number,
 ): TokenLogprob[] | null {

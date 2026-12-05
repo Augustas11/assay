@@ -149,6 +149,21 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) {
     return true;
   }
+  // 2002::/16 6to4 IPv4-in-IPv6 tunnel
+  if (hextets[0] === 0x2002) {
+    return true;
+  }
+  // ::ffff:0:0:0/96 SIIT IPv4-translated addresses
+  if (
+    hextets[0] === 0 &&
+    hextets[1] === 0 &&
+    hextets[2] === 0 &&
+    hextets[3] === 0 &&
+    hextets[4] === 0xffff &&
+    hextets[5] === 0
+  ) {
+    return true;
+  }
 
   return false;
 }
