@@ -56,6 +56,17 @@ function cleanEnvValue(value?: string): string | undefined {
   return trimmed;
 }
 
+export function parseHederaPrivateKey(raw: string): PrivateKey {
+  try {
+    return PrivateKey.fromString(raw);
+  } catch {
+    return PrivateKey.fromStringECDSA(raw);
+  }
+}
+
+export const DEMO_SCORECARD_TOPIC_ID = "0.0.5004021";
+export const DEMO_PNL_TOPIC_ID = "0.0.5004022";
+
 export class HederaAuditLedger {
   private readonly network: HederaNetworkId;
   private readonly simulate: boolean;
@@ -76,6 +87,7 @@ export class HederaAuditLedger {
     scorecardTopicId?: string;
     pnlTopicId?: string;
     mirrorBaseUrl?: string;
+    allowBootstrapTopics?: boolean;
   } = {}) {
     this.network =
       options.network ??
@@ -94,10 +106,10 @@ export class HederaAuditLedger {
     this.scorecardTopicId =
       cleanEnvValue(
         options.scorecardTopicId ?? process.env.ASSAY_HCS_SCORECARD_TOPIC,
-      ) ?? "0.0.5004021";
+      ) ?? DEMO_SCORECARD_TOPIC_ID;
     this.pnlTopicId =
       cleanEnvValue(options.pnlTopicId ?? process.env.ASSAY_HCS_PNL_TOPIC) ??
-      "0.0.5004022";
+      DEMO_PNL_TOPIC_ID;
 
     const accountId = cleanEnvValue(
       options.accountId ?? process.env.HEDERA_ACCOUNT_ID,
@@ -108,12 +120,26 @@ export class HederaAuditLedger {
     const hasCreds = Boolean(accountId && privateKey);
     this.simulate = options.simulate ?? !hasCreds;
 
-    if (!this.simulate && accountId && privateKey) {
+    if (!this.simulate) {
+      if (!accountId || !privateKey) {
+        throw new Error(
+          "Live Hedera mode requires HEDERA_ACCOUNT_ID and HEDERA_PRIVATE_KEY",
+        );
+      }
+      if (
+        !options.allowBootstrapTopics &&
+        (this.scorecardTopicId === DEMO_SCORECARD_TOPIC_ID ||
+          this.pnlTopicId === DEMO_PNL_TOPIC_ID)
+      ) {
+        throw new Error(
+          "Live Hedera mode requires configured ASSAY_HCS_SCORECARD_TOPIC and ASSAY_HCS_PNL_TOPIC (demo topics forbidden)",
+        );
+      }
       this.client =
         this.network === "hedera:mainnet"
           ? Client.forMainnet()
           : Client.forTestnet();
-      this.client.setOperator(accountId, PrivateKey.fromStringECDSA(privateKey));
+      this.client.setOperator(accountId, parseHederaPrivateKey(privateKey));
     }
   }
 

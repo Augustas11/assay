@@ -37,6 +37,7 @@ async function main() {
       simulate: false,
       accountId,
       privateKey,
+      allowBootstrapTopics: true,
     });
     const topics = await ledger.ensureTopics();
     console.log(`Created/Resolved Scorecard Topic: ${topics.scorecardTopicId}`);

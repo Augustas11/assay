@@ -3,6 +3,7 @@ import {
   buildViralReceiptCard,
   createDemoEvidenceBundles,
   DEMO_AUDITOR_EVM_KEY,
+  deriveEd25519PublicKeyPem,
   generateEd25519Keypair,
   scoreEvidenceBundle,
   sha256Hex,
@@ -259,8 +260,35 @@ function resolveEvmChainName(chainId: number): string {
   }
 }
 
+export function assertLiveConfig(): {
+  edKeys: { publicKeyPem: string; privateKeyPem: string };
+  evmAuditorKey: `0x${string}`;
+} {
+  const edPemRaw = process.env.ASSAY_SIGNING_KEY_PEM?.trim();
+  if (!edPemRaw) {
+    throw new Error("Live mode requires ASSAY_SIGNING_KEY_PEM to be configured");
+  }
+  const normalizedPem = edPemRaw.includes("\\n")
+    ? edPemRaw.replace(/\\n/g, "\n")
+    : edPemRaw;
+  const publicKeyPem = deriveEd25519PublicKeyPem(normalizedPem);
+
+  const evmKey = process.env.ASSAY_EVM_AUDITOR_KEY?.trim();
+  if (!evmKey || !/^0x[0-9a-fA-F]{64}$/.test(evmKey)) {
+    throw new Error("Live mode requires a valid 32-byte ASSAY_EVM_AUDITOR_KEY");
+  }
+  if (evmKey.toLowerCase() === DEMO_AUDITOR_EVM_KEY.toLowerCase()) {
+    throw new Error("Live mode forbids using DEMO_AUDITOR_EVM_KEY");
+  }
+  return {
+    edKeys: { privateKeyPem: normalizedPem, publicKeyPem },
+    evmAuditorKey: evmKey as `0x${string}`,
+  };
+}
+
 export class AssayClearinghouse {
-  private readonly edKeys = generateEd25519Keypair();
+  private readonly edKeys: { publicKeyPem: string; privateKeyPem: string };
+  private readonly evmAuditorKey: `0x${string}`;
   private readonly bundles: Record<string, EvidenceBundle> = {};
   private scorecards: Record<string, SignedScorecardEnvelope> = {};
   private viralCards: Record<string, ViralReceiptCard> = {};
@@ -288,6 +316,26 @@ export class AssayClearinghouse {
       options.liveArena ??
       (!this.simulateMode &&
         Boolean(process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim()));
+
+    if (!this.simulateMode) {
+      const liveCfg = assertLiveConfig();
+      this.edKeys = liveCfg.edKeys;
+      this.evmAuditorKey = liveCfg.evmAuditorKey;
+    } else {
+      const envPem = process.env.ASSAY_SIGNING_KEY_PEM?.trim();
+      this.edKeys = envPem
+        ? {
+            privateKeyPem: envPem.includes("\\n")
+              ? envPem.replace(/\\n/g, "\n")
+              : envPem,
+            publicKeyPem: deriveEd25519PublicKeyPem(
+              envPem.includes("\\n") ? envPem.replace(/\\n/g, "\n") : envPem,
+            ),
+          }
+        : generateEd25519Keypair();
+      this.evmAuditorKey = DEMO_AUDITOR_EVM_KEY;
+    }
+
     this.ledger = new HederaAuditLedger({
       simulate: this.simulateMode,
       network: options.network,
@@ -761,7 +809,7 @@ export class AssayClearinghouse {
     const attestation = buildEip712Attestation(scorecard, scorecardSha256);
     const eip712 = await signScorecardEip712(
       attestation,
-      DEMO_AUDITOR_EVM_KEY,
+      this.evmAuditorKey,
     );
 
     const envelope: SignedScorecardEnvelope = {

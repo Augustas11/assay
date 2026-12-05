@@ -1,5 +1,6 @@
+import { DEMO_AUDITOR_EVM_KEY, generateEd25519Keypair } from "@assay/core";
 import { describe, expect, it } from "vitest";
-import { AssayClearinghouse } from "../src/index.js";
+import { AssayClearinghouse, resolveHederaCaip2Network } from "../src/index.js";
 
 describe("AssayClearinghouse Bonded Arena", () => {
   it("reveals target after posting bond, settles round, slashes trivia bot, and updates leaderboard", async () => {
@@ -180,5 +181,34 @@ describe("AssayClearinghouse Bonded Arena", () => {
 
     const snap = ch.exportSnapshot();
     expect(snap.sealedRounds?.[1]?.targetEns).toBe("real-target.providers.assay.eth");
+  });
+
+  it("fails closed in live mode when signers, non-demo EVM key, or Hedera creds are missing", () => {
+    const prevEd = process.env.ASSAY_SIGNING_KEY_PEM;
+    const prevEvm = process.env.ASSAY_EVM_AUDITOR_KEY;
+    const prevNet = process.env.HEDERA_NETWORK;
+    try {
+      delete process.env.ASSAY_SIGNING_KEY_PEM;
+      delete process.env.ASSAY_EVM_AUDITOR_KEY;
+      expect(() => new AssayClearinghouse({ simulate: false })).toThrow(/ASSAY_SIGNING_KEY_PEM/);
+
+      const kp = generateEd25519Keypair();
+      process.env.ASSAY_SIGNING_KEY_PEM = kp.privateKeyPem;
+      process.env.ASSAY_EVM_AUDITOR_KEY = DEMO_AUDITOR_EVM_KEY;
+      expect(() => new AssayClearinghouse({ simulate: false })).toThrow(/DEMO_AUDITOR_EVM_KEY/);
+
+      process.env.ASSAY_EVM_AUDITOR_KEY = `0x${"77".repeat(32)}`;
+      expect(() => new AssayClearinghouse({ simulate: false })).toThrow(/HEDERA_ACCOUNT_ID/);
+
+      process.env.HEDERA_NETWORK = "hedera:mainnet";
+      expect(resolveHederaCaip2Network()).toBe("hedera:mainnet");
+    } finally {
+      if (prevEd === undefined) delete process.env.ASSAY_SIGNING_KEY_PEM;
+      else process.env.ASSAY_SIGNING_KEY_PEM = prevEd;
+      if (prevEvm === undefined) delete process.env.ASSAY_EVM_AUDITOR_KEY;
+      else process.env.ASSAY_EVM_AUDITOR_KEY = prevEvm;
+      if (prevNet === undefined) delete process.env.HEDERA_NETWORK;
+      else process.env.HEDERA_NETWORK = prevNet;
+    }
   });
 });

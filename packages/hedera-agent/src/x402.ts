@@ -2,6 +2,7 @@ import { x402Client } from "@x402/core/client";
 import { wrapFetchWithPayment } from "@x402/fetch";
 import {
   ExactHederaScheme,
+  HEDERA_MAINNET_CAIP2,
   HEDERA_TESTNET_CAIP2,
   PrivateKey,
   createClientHederaSigner,
@@ -30,22 +31,44 @@ export interface X402Challenge {
   memo: string;
 }
 
+export function resolveHederaCaip2Network(
+  override?: string,
+): "hedera:mainnet" | "hedera:testnet" {
+  const net = override ?? process.env.HEDERA_NETWORK;
+  return net === "hedera:mainnet" ? HEDERA_MAINNET_CAIP2 : HEDERA_TESTNET_CAIP2;
+}
+
+function parseX402PrivateKey(raw: string): PrivateKey {
+  try {
+    return PrivateKey.fromString(raw);
+  } catch {
+    return PrivateKey.fromStringECDSA(raw);
+  }
+}
+
 export function buildHederaX402Challenge(params: {
   payTo: string;
   amountHbar: number;
   memo: string;
   facilitatorUrl?: string;
+  network?: string;
 }): X402Challenge {
+  const network = resolveHederaCaip2Network(params.network);
   const tinybars = Math.round(params.amountHbar * 100_000_000);
   return {
     x402Version: 2,
     scheme: "exact",
-    network: HEDERA_TESTNET_CAIP2,
+    network,
     asset: "HBAR",
     amountTinybar: String(tinybars),
     amountHbar: params.amountHbar,
     payTo: params.payTo,
-    facilitatorUrl: params.facilitatorUrl ?? "https://api.testnet.blocky402.com",
+    facilitatorUrl:
+      params.facilitatorUrl ??
+      process.env.FACILITATOR_URL?.trim() ??
+      (network === HEDERA_MAINNET_CAIP2
+        ? "https://api.blocky402.com"
+        : "https://api.testnet.blocky402.com"),
     memo: params.memo,
   };
 }
@@ -54,18 +77,20 @@ export function createHederaX402Fetcher(options: {
   accountId?: string;
   privateKey?: string;
   simulate?: boolean;
+  network?: string;
 }) {
   const simulate =
     options.simulate ?? (!options.accountId || !options.privateKey);
+  const network = resolveHederaCaip2Network(options.network);
 
   if (!simulate && options.accountId && options.privateKey) {
     const signer = createClientHederaSigner(
       options.accountId,
-      PrivateKey.fromStringECDSA(options.privateKey),
-      { network: HEDERA_TESTNET_CAIP2 },
+      parseX402PrivateKey(options.privateKey),
+      { network: network as typeof HEDERA_TESTNET_CAIP2 },
     );
     const client = new x402Client();
-    client.register(HEDERA_TESTNET_CAIP2, new ExactHederaScheme(signer));
+    client.register(network, new ExactHederaScheme(signer));
     const paidFetch = wrapFetchWithPayment(fetch, client);
     return {
       simulate: false,
