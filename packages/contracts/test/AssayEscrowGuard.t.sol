@@ -142,4 +142,106 @@ contract AssayEscrowGuardTest {
         vm.expectRevert(bytes("Attestation stale"));
         guard.releaseBatchSettlement(staleAtt, sig);
     }
+
+    function test_ConsistentVerdictCannotFreezeEscrow() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 1 ether}(HONEST_NODE, honestHost);
+
+        AssayEscrowGuard.AssayAttestation memory okAtt = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: HONEST_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x4b9e)),
+            top1RateBps: 9167,
+            meanLogprobScaled: -2800,
+            verdict: 1,
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 3,
+            scorecardSha256: keccak256("scorecard-consistent"),
+            windowEnd: uint64(block.timestamp)
+        });
+        bytes memory sig = _sign(okAtt);
+
+        vm.expectRevert(bytes("Only cheat verdicts freeze"));
+        guard.freezeAndOpenDispute(okAtt, sig);
+    }
+
+    function test_ModelSwapPermissionlesslyFreezesEscrow() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 1 ether}(CHEATER_NODE, cheaterHost);
+
+        AssayEscrowGuard.AssayAttestation memory swapAtt = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: CHEATER_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x1111)),
+            top1RateBps: 1200,
+            meanLogprobScaled: -14500,
+            verdict: 3, // MODEL_SWAP
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 4,
+            scorecardSha256: keccak256("scorecard-swap"),
+            windowEnd: uint64(block.timestamp)
+        });
+        bytes memory sig = _sign(swapAtt);
+
+        guard.freezeAndOpenDispute(swapAtt, sig);
+        (, , uint256 queued, , bool frozen, bool disputeOpen, , uint8 lastVerdict) = guard.escrows(CHEATER_NODE);
+        require(frozen && disputeOpen && queued == 0 && lastVerdict == 3, "MODEL_SWAP must freeze escrow");
+    }
+
+    function test_InvalidSignerRevertsFreeze() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 1 ether}(CHEATER_NODE, cheaterHost);
+
+        AssayEscrowGuard.AssayAttestation memory att = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: CHEATER_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x4b9e)),
+            top1RateBps: 4167,
+            meanLogprobScaled: -8500,
+            verdict: 2,
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 5,
+            scorecardSha256: keccak256("scorecard-bad-sig"),
+            windowEnd: uint64(block.timestamp)
+        });
+        bytes32 digest = guard.hashAttestation(att);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0x1234, digest);
+        bytes memory badSig = abi.encodePacked(r, s, v);
+
+        vm.expectRevert(bytes("Invalid auditor sig"));
+        guard.freezeAndOpenDispute(att, badSig);
+    }
+
+    function test_CancelQueuedSettlementResetsQueueAndBlocksRelease() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 1 ether}(HONEST_NODE, honestHost);
+
+        vm.prank(governance);
+        guard.queueBatchSettlement(HONEST_NODE, 0.5 ether, 1);
+
+        vm.prank(governance);
+        guard.cancelQueuedSettlement(HONEST_NODE);
+
+        (, , uint256 queued, , , , , ) = guard.escrows(HONEST_NODE);
+        require(queued == 0, "Queued settlement should be cleared");
+
+        AssayEscrowGuard.AssayAttestation memory att = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: HONEST_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x4b9e)),
+            top1RateBps: 9167,
+            meanLogprobScaled: -2800,
+            verdict: 1,
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 6,
+            scorecardSha256: keccak256("scorecard-cancelled"),
+            windowEnd: uint64(block.timestamp)
+        });
+        bytes memory sig = _sign(att);
+
+        vm.warp(block.timestamp + 2);
+        vm.prank(governance);
+        vm.expectRevert(bytes("No queued settlement"));
+        guard.releaseBatchSettlement(att, sig);
+    }
 }
