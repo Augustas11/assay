@@ -87,7 +87,10 @@ interface OpenAiTokenLogprob {
 
 interface OpenAiChatResponse {
   choices?: Array<{
-    message?: { content?: string | null };
+    message?: {
+      content?: string | null;
+      reasoning_content?: string | null;
+    };
     logprobs?: { content?: OpenAiTokenLogprob[] | null } | null;
   }>;
 }
@@ -202,12 +205,12 @@ async function fetchSingleProbe(
   const res = await fetch(url, {
     method: "POST",
     headers,
-    signal: AbortSignal.timeout(ctx.timeoutMs ?? 15_000),
+    signal: AbortSignal.timeout(ctx.timeoutMs ?? 30_000),
     body: JSON.stringify({
       model: ctx.modelId,
       messages: [{ role: "user", content: probe.prompt }],
       temperature: 0,
-      max_tokens: 48,
+      max_tokens: 256,
       logprobs: true,
       top_logprobs: 5,
     }),
@@ -222,7 +225,10 @@ async function fetchSingleProbe(
 
   const payload = (await res.json()) as OpenAiChatResponse;
   const choice = payload.choices?.[0];
-  const response = choice?.message?.content ?? "";
+  const response =
+    choice?.message?.content?.trim() ||
+    choice?.message?.reasoning_content?.trim() ||
+    "";
   const lowerResp = response.toLowerCase();
   const capabilityProbePassed = probe.expectedSubstrings.some((needle) =>
     lowerResp.includes(needle.toLowerCase()),

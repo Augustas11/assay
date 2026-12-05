@@ -47,7 +47,7 @@ function makeOpenAiPayload(
 }
 
 async function withMockSeller(
-  mode: "honest" | "quantized" | "no_logprobs",
+  mode: "honest" | "quantized" | "no_logprobs" | "reasoning_only_no_logprobs",
   fn: (baseUrl: string) => Promise<void>,
 ) {
   const server = http.createServer((req, res) => {
@@ -56,6 +56,7 @@ async function withMockSeller(
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         messages?: Array<{ content?: string }>;
+        max_tokens?: number;
       };
       const prompt = body.messages?.[0]?.content ?? "";
       let answer = "6";
@@ -67,7 +68,23 @@ async function withMockSeller(
           ? makeOpenAiPayload(answer, 1.0, -0.07, true)
           : mode === "quantized"
             ? makeOpenAiPayload(answer, 0.25, -0.82, true)
-            : makeOpenAiPayload(answer, 1.0, -0.07, false);
+            : mode === "reasoning_only_no_logprobs"
+              ? {
+                  id: "chatcmpl-reason",
+                  object: "chat.completion",
+                  choices: [
+                    {
+                      index: 0,
+                      message: {
+                        role: "assistant",
+                        content: (body.max_tokens ?? 0) >= 256 ? answer : "",
+                        reasoning_content: `Reasoning trace leading to ${answer}`,
+                      },
+                      logprobs: null,
+                    },
+                  ],
+                }
+              : makeOpenAiPayload(answer, 1.0, -0.07, false);
 
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
@@ -152,6 +169,20 @@ describe("@assay/core AntSeed AIP-3 adapter & live HTTP probe", () => {
       expect(res.logprobsSupported).toBe(false);
       expect(res.verdict).toBe("UNDETERMINED");
       expect(res.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
+    });
+  });
+
+  it("allocates 256-token budget for reasoning_content models and passes capability check", async () => {
+    const verifier = createAssayAip3Verifier();
+    await withMockSeller("reasoning_only_no_logprobs", async (url) => {
+      const res = await verifier.runAudit({
+        modelId: "zai-org/glm-5.3-flash-uncensored",
+        sellerEndpoint: url,
+      });
+      expect(res.logprobsSupported).toBe(false);
+      expect(res.scorecard.capabilityProbePassed).toBe(true);
+      expect(res.comparison.kbfVerdict).toBe("SAME");
+      expect(res.verdict).toBe("UNDETERMINED");
     });
   });
 });
