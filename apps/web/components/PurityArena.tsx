@@ -9,8 +9,8 @@ const STEPS = [
     id: "arena",
     title: "Bonded blinded rounds",
     summary:
-      "Assay posts a hashed target commitment so endpoints stay hidden until auditors post a 0.005 ETH bond. Commit-reveal stops provider whitelisting and Sybil spam while slashing rubber-stampers.",
-    spec: "AssayArena.sol · 0.005 ETH bond · commit-reveal anti-collusion",
+      "Assay posts a hashed target commitment so endpoints stay hidden until auditors post a 0.001 ETH bond. Commit-reveal stops provider whitelisting and Sybil spam while slashing rubber-stampers.",
+    spec: "AssayArena.sol · 0.001 ETH max bond · commit-reveal anti-collusion",
   },
   {
     id: "ens",
@@ -61,7 +61,7 @@ export function PurityArena({
   onProbe,
   onBuyScorecard,
 }: PurityArenaProps) {
-  const [selectedProvider, setSelectedProvider] = useState("cutrate-q4.providers.assay.eth");
+  const [selectedProvider, setSelectedProvider] = useState("");
   const [rightTab, setRightTab] = useState<"x" | "hcs" | "ens">("x");
   const [copiedX, setCopiedX] = useState(false);
   const [copiedEns, setCopiedEns] = useState(false);
@@ -70,7 +70,7 @@ export function PurityArena({
   const activeProvider =
     state?.providers.includes(selectedProvider)
       ? selectedProvider
-      : state?.providers[0] ?? "cutrate-q4.providers.assay.eth";
+      : state?.providers[0] ?? "";
 
   const bundle = state?.bundles[activeProvider];
   const envelope = state?.scorecards[activeProvider];
@@ -103,11 +103,7 @@ export function PurityArena({
           {/* Left Pane: Provider List + Clearinghouse P&L */}
           <div className="lg:col-span-3 border-b lg:border-b-0 lg:border-r border-[#333333] flex flex-col justify-between">
             <div className="divide-y divide-[#2b2b2b]">
-              {(state?.providers ?? [
-                "honest-fp16.providers.assay.eth",
-                "cutrate-q4.providers.assay.eth",
-                "bait-small.providers.assay.eth",
-              ]).map((p) => {
+              {(state?.providers ?? []).map((p) => {
                 const isSelected = p === activeProvider;
                 const pVerdict = state?.scorecards[p]?.scorecard.verdict ?? "UNVERIFIED";
                 return (

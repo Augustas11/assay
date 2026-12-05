@@ -71,11 +71,12 @@ Probe any live AntSeed or OpenAI-compatible endpoint directly from the console (
 Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** (with **Base Sepolia `84532`** supported for rehearsal) and **Hedera Mainnet (`hedera:mainnet`)**. **Do not enable live mode on mainnet without configuring persistent KV, a multisig governance contract, and non-demo signing keys.**
 
 ```bash
-# 1. Deploy AssayAgentRegistry, AssayEscrowGuard, and AssayArena to Base Mainnet (chain 8453)
+# 1. Deploy AssayAgentRegistry, AssayEscrowGuard, and AssayArena to Base Sepolia (84532) or Base Mainnet (8453)
 #    Use an encrypted Foundry keystore (--account) or hardware wallet (--ledger); never pass raw --private-key flags on CLI.
 EXPECTED_CHAIN_ID=8453 ASSAY_GOVERNANCE_ADDRESS=0xYOUR_MULTISIG ASSAY_AUDITOR_EVM_ADDRESS=0xYOUR_AUDITOR \
   pnpm run deploy:base -- --account assay-deployer
-#    Note: On live networks (chainid != 31337), DeployAssay.s.sol requires ASSAY_GOVERNANCE_ADDRESS to have deployed contract code (multisig/smart account) and rejects zero EXPECTED_CHAIN_ID.
+#    For Base Sepolia rehearsal: `EXPECTED_CHAIN_ID=84532 ... pnpm run deploy:sepolia -- --account assay-deployer`
+#    Note: On live networks (chainid != 31337), DeployAssay.s.sol requires ASSAY_GOVERNANCE_ADDRESS to be a real smart account/multisig (rejecting EOAs, EIP-7702 0xef0100 delegations, and all 10 Anvil default test keys).
 #    Before accepting buyer deposits in AssayEscrowGuard, governance must call setPayoutRecipient(providerEnsNode, recipient).
 
 # 2. Provision Hedera Mainnet HCS Scorecard & P&L topics
@@ -83,7 +84,7 @@ HEDERA_NETWORK=hedera:mainnet HEDERA_ACCOUNT_ID=0.0.XXXX HEDERA_PRIVATE_KEY=0xYO
   pnpm run bootstrap:live -- --create-topics
 
 # 3. Set required Vercel production env vars, then redeploy:
-#    NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, NEXT_PUBLIC_ASSAY_CHAIN_ID=8453, ASSAY_SIMULATE_X402=0,
+#    NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, NEXT_PUBLIC_ASSAY_CHAIN_ID=8453, ASSAY_SIMULATE_X402=0 (must be '0' or '1'),
 #    HEDERA_NETWORK=hedera:mainnet, ASSAY_HCS_SCORECARD_TOPIC, ASSAY_HCS_PNL_TOPIC,
 #    ASSAY_SIGNING_KEY_PEM, ASSAY_EVM_AUDITOR_KEY, ASSAY_MIN_CONFIRMATIONS=3,
 #    and REQUIRED KV_REST_API_URL + KV_REST_API_TOKEN (server fails closed without KV in live mode).
@@ -91,5 +92,5 @@ HEDERA_NETWORK=hedera:mainnet HEDERA_ACCOUNT_ID=0.0.XXXX HEDERA_PRIVATE_KEY=0xYO
 
 ## Mainnet Security Boundaries & Known Limitations
 
-- **Fixed Default Probe Bank (Design Risk & Mitigation):** The built-in 9-probe bank in `packages/core/src/antseed-aip3.ts` is public. An adversarial endpoint could inspect incoming prompts/parameters (`temperature=0`, `seed=42`) and route known probes to a full-precision model while serving compressed weights to real traffic. Production auditors should supply private rotating probe banks via `--probes-file <path> --sample-probes <n> --probe-seed <int>`. To bound exposure while the default bank remains open, `AssayArena.sol` enforces hard on-chain caps (`MAX_BOND_WEI = 0.001 ether`, `MAX_BOUNTY_WEI = 0.01 ether`).
-- **Operator-Settled Arena Ground Truth:** `AssayArena.settleRound` trusts `governance` to submit the post-deadline ground truth verdict, bounded by a 3-day `SETTLE_GRACE` escape hatch allowing anyone to invoke `refundExpiredRound(roundId)`. Production deployments require a multisig or Bloxchain `AccountBlox` smart account (`governance.code.length > 0`).
+- **Probe Bank & Request Fingerprinting Hardening:** Each audit randomizes its `auditSeed` and per-probe `max_tokens` (without requesting unnecessary seller greedy logprobs), enforces a minimum of 8 total probes (`>= 6` open-ended differential probes) for `CONSISTENT` verdicts, and binds `auditSeed` + `probeIds` inside the signed scorecard. Signing an attested scorecard via `--eip712-key` requires a private `--probes-file` (unless `--allow-public-probes` is passed for local tests).
+- **Operator-Settled Arena Ground Truth & On-Chain Caps:** `AssayArena.settleRound` trusts `governance` to submit the post-deadline ground-truth verdict (not committed at round open). Exposure is bounded on-chain by `MIN_BOND_WEI = 0.0001 ether`, `MAX_BOND_WEI = 0.001 ether`, `MAX_BOUNTY_WEI = 0.01 ether`, `MAX_DURATION_SEC = 30 days`, and a 3-day `SETTLE_GRACE` escape hatch allowing anyone to invoke `refundExpiredRound(roundId)`. Production deployments require a real multisig or Bloxchain `AccountBlox` smart account (`DeployAssay.s.sol` blocks EOAs, EIP-7702 `0xef0100` delegations, and all 10 Anvil default test addresses).

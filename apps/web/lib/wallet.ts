@@ -69,12 +69,20 @@ const CHAIN_MAP: Record<number, EvmChainConfig> = {
   },
 };
 
-const VALID_VERDICTS = new Set(["CONSISTENT", "QUANT_DRIFT", "MODEL_SWAP"]);
+export type AssayScorecardVerdict = "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
+const VALID_VERDICTS = new Set<AssayScorecardVerdict>([
+  "CONSISTENT",
+  "QUANT_DRIFT",
+  "MODEL_SWAP",
+]);
 
 /** Parse pasted CLI envelope JSON, bare scorecard JSON, or 32-byte 0x hash and compute RFC 8785 JCS SHA-256 matching CLI. */
 export async function parseAndHashScorecardInput(
   rawInput: string,
-): Promise<{ scorecardSha256: `0x${string}` }> {
+): Promise<{
+  scorecardSha256: `0x${string}`;
+  parsedVerdict?: AssayScorecardVerdict;
+}> {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     throw new Error(
@@ -110,7 +118,7 @@ export async function parseAndHashScorecardInput(
     typeof scorecard.claimedModelId !== "string" ||
     !scorecard.claimedModelId.trim() ||
     typeof scorecard.verdict !== "string" ||
-    !VALID_VERDICTS.has(scorecard.verdict)
+    !VALID_VERDICTS.has(scorecard.verdict as AssayScorecardVerdict)
   ) {
     throw new Error(
       "JSON does not look like a valid Assay scorecard (expected providerEns, claimedModelId, and verdict)",
@@ -125,7 +133,10 @@ export async function parseAndHashScorecardInput(
       );
     }
   }
-  return { scorecardSha256: recomputed };
+  return {
+    scorecardSha256: recomputed,
+    parsedVerdict: scorecard.verdict as AssayScorecardVerdict,
+  };
 }
 
 interface Eip1193Provider {

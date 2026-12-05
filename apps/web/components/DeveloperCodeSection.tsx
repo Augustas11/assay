@@ -8,8 +8,8 @@ const TABS = [
     id: "arena",
     label: "Enter an arena round",
     tag: "TypeScript",
-    code: `// 1. Stake 0.005 ETH on AssayArena.sol, then sign an EIP-191 reveal request
-await arena.write.postBondToEnter([1n], { value: parseEther("0.005") });
+    code: `// 1. Stake 0.001 ETH on AssayArena.sol, then sign an EIP-191 reveal request
+await arena.write.postBondToEnter([1n], { value: parseEther("0.001") });
 
 const sig = await wallet.signMessage({ message: \`assay-reveal:\${chainId}:\${arenaAddr}:1:\${addr}:\${nonce}:\${expiry}\` });
 const { endpointUrl } = await fetch("/api/arena/reveal", {
@@ -47,7 +47,7 @@ print(result["verdict"], result["overallTop1Rate"], result["overallMeanLogprob"]
 const res = await fetch("/api/buy-scorecard", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ providerEns: "cutrate-q4.providers.assay.eth" }),
+  body: JSON.stringify({ providerEns: "sample-host.providers.assay.eth" }),
 });
 const { result } = await res.json();
 console.log(result.envelope.scorecard.verdict, result.pnlSummary.netProfitHbar);`,

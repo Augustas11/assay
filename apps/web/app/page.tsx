@@ -41,9 +41,14 @@ export default function AssayConsolePage() {
 
   useEffect(() => {
     void (async () => {
-      const res = await fetch("/api/state");
-      const data = (await res.json()) as StateSnapshot;
-      setState(data);
+      try {
+        const res = await fetch("/api/state", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as StateSnapshot;
+        setState(data);
+      } catch {
+        // Leave initial simulation banner visible if initial /api/state load fails or is rate-limited
+      }
     })();
   }, []);
 
@@ -214,7 +219,7 @@ export default function AssayConsolePage() {
           arenaAddress,
           from: signer,
           roundId: BigInt(fresh?.arenaRound.roundId ?? 1),
-          bondEth: fresh?.arenaRound.bondEth ?? "0.005",
+          bondEth: fresh?.arenaRound.bondEth ?? "0.001",
           chainId: fresh?.runtimeStatus?.evmChainId,
         });
         await waitForWalletTxConfirmation(txHash);
@@ -329,7 +334,13 @@ export default function AssayConsolePage() {
       const chosenVerdict = params.verdict ?? "QUANT_DRIFT";
       if (isLiveRoundActive() && arenaAddress) {
         const rawScorecard = params.scorecardInput?.trim() ?? "";
-        const { scorecardSha256 } = await parseAndHashScorecardInput(rawScorecard);
+        const { scorecardSha256, parsedVerdict } =
+          await parseAndHashScorecardInput(rawScorecard);
+        if (parsedVerdict && parsedVerdict !== chosenVerdict) {
+          throw new Error(
+            `Pasted scorecard verdict (${parsedVerdict}) does not match selected button (${chosenVerdict})`,
+          );
+        }
         const signer = walletAddress ?? (await connectEvmWallet(state?.runtimeStatus?.evmChainId));
         if (!walletAddress) setWalletAddress(signer);
         txHash = await sendArenaVerdictTx({
