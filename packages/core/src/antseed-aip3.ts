@@ -17,7 +17,53 @@ import type {
 /** AntSeed AIP-3 verdict taxonomy for pluggable model verifiers. */
 export type Aip3Verdict = "SAME" | "DIFF" | "UNDETERMINED";
 
-/** Context passed by an AIP-3 buyer node into a pluggable verifier run. */
+/** How Assay anchored the live audit verdict. */
+export type LiveVerificationMode =
+  | "REFERENCE_PREFILL"
+  | "REFERENCE_DIFFERENTIAL"
+  | "UNANCHORED_PREFLIGHT";
+
+/** Comparison between claimed model ID and vendor-returned `payload.model`. */
+export type ModelIdBindingStatus =
+  | "MATCH"
+  | "VARIANT_MISMATCH"
+  | "UNDERSPECIFIED"
+  | "MISSING";
+
+/** Parity between target reasoning traces and reference reasoning traces. */
+export type ReasoningParityStatus =
+  | "MATCH"
+  | "MISSING_ON_TARGET"
+  | "EXTRA_ON_TARGET"
+  | "UNKNOWN";
+
+/** Per-probe summary exposed in `diagnostics.probeSummaries`. */
+export interface LiveProbeSampleSummary {
+  sampleId: string;
+  capabilityPassed: boolean;
+  observedModel?: string;
+  reasoningPresent: boolean;
+  targetPreview: string;
+  referencePreview?: string;
+  agreementScore?: number;
+}
+
+/** Rich diagnostic breakdown accompanying every live audit result. */
+export interface LiveProbeDiagnostics {
+  verificationMode: LiveVerificationMode;
+  observedModels: string[];
+  modelIdStatus: ModelIdBindingStatus;
+  targetReasoningTraces: number;
+  referenceReasoningTraces?: number;
+  reasoningParity?: ReasoningParityStatus;
+  referenceAgreementRate?: number;
+  exactMatchRate?: number;
+  selfReportedLogprobsIgnored: boolean;
+  probeSummaries: LiveProbeSampleSummary[];
+  findings: string[];
+}
+
+/** Context passed by an AIP-3 buyer node or CLI into a live verifier run. */
 export interface Aip3VerifierContext {
   modelId: string;
   sellerEndpoint: string;
@@ -25,9 +71,15 @@ export interface Aip3VerifierContext {
   epoch?: number;
   apiKey?: string;
   timeoutMs?: number;
+  referenceEndpoint?: string;
+  referenceModelId?: string;
+  referenceApiKey?: string;
+  referenceMode?: "auto" | "differential" | "prefill";
+  concurrency?: number;
+  maxRetries?: number;
 }
 
-/** Side-by-side verdict comparison between AntSeed KBF behavioral checks and Assay prefill logprobs. */
+/** Side-by-side verdict comparison between behavioral checks and Assay purity scoring. */
 export interface KbfVsAssayComparison {
   kbfVerdict: Aip3Verdict;
   assayVerdict: Aip3Verdict;
@@ -48,6 +100,7 @@ export interface Aip3AuditResult {
   ed25519PublicKeyPem: string;
   claims: Aip3VerificationClaims;
   comparison: KbfVsAssayComparison;
+  diagnostics: LiveProbeDiagnostics;
 }
 
 export interface LiveProbePrompt {
@@ -64,7 +117,8 @@ export const DEFAULT_LIVE_PROBES: readonly LiveProbePrompt[] = [
   },
   {
     id: "code-binary-search",
-    prompt: "In Python, what time complexity is binary search on a sorted list? Answer briefly.",
+    prompt:
+      "In Python, what time complexity is binary search on a sorted list? Answer briefly.",
     expectedSubstrings: ["O(log n)", "log"],
   },
   {
@@ -72,27 +126,45 @@ export const DEFAULT_LIVE_PROBES: readonly LiveProbePrompt[] = [
     prompt: "What is 13 << 2 in binary arithmetic? Reply with the decimal number.",
     expectedSubstrings: ["52"],
   },
+  {
+    id: "struct-hash-chaining",
+    prompt:
+      "Explain in two concise sentences how a hash table resolves collisions using separate chaining.",
+    expectedSubstrings: ["bucket", "chain", "linked", "list"],
+  },
 ];
 
-interface OpenAiTopLogprob {
-  token?: string;
-  logprob?: number;
-}
-
-interface OpenAiTokenLogprob {
-  token?: string;
-  logprob?: number;
-  top_logprobs?: OpenAiTopLogprob[];
-}
-
 interface OpenAiChatResponse {
+  model?: string;
   choices?: Array<{
     message?: {
       content?: string | null;
       reasoning_content?: string | null;
     };
-    logprobs?: { content?: OpenAiTokenLogprob[] | null } | null;
+    logprobs?: { content?: unknown[] | null } | null;
   }>;
+}
+
+interface OpenAiCompletionResponse {
+  model?: string;
+  choices?: Array<{
+    text?: string;
+    logprobs?: {
+      tokens?: string[];
+      token_logprobs?: Array<number | null>;
+      top_logprobs?: Array<Record<string, number> | null>;
+      text_offset?: number[];
+    } | null;
+  }>;
+}
+
+interface EndpointProbeOutcome {
+  probe: LiveProbePrompt;
+  observedModel?: string;
+  response: string;
+  reasoningPresent: boolean;
+  capabilityProbePassed: boolean;
+  hasLogprobs: boolean;
 }
 
 /** Map Assay's purity classification to the AntSeed AIP-3 verdict union. */
@@ -108,9 +180,10 @@ export function mapAssayToAip3Verdict(verdict: AuditVerdict): Aip3Verdict {
   }
 }
 
-/** Compare behavioral Knowledge Boundary Fingerprinting (KBF) against Assay's logprob purity verdict. */
+/** Compare behavioral Knowledge Boundary Fingerprinting (KBF) against Assay's verdict. */
 export function compareWithKbfAuditor(
   scorecard: AssayScorecard,
+  diagnostics?: LiveProbeDiagnostics,
 ): KbfVsAssayComparison {
   const kbfVerdict: Aip3Verdict = scorecard.capabilityProbePassed
     ? "SAME"
@@ -118,24 +191,44 @@ export function compareWithKbfAuditor(
   const assayVerdict = mapAssayToAip3Verdict(scorecard.verdict);
 
   if (assayVerdict === "UNDETERMINED") {
+    const explanation = diagnostics?.selfReportedLogprobsIgnored
+      ? "Target exposed self-reported logprobs, which are unforgeable only when scored against a reference model; supply a reference endpoint to verify FP16 purity."
+      : "No trusted reference endpoint or reference prefill logprobs provided; Assay failed closed rather than trusting unanchored target outputs.";
     return {
       kbfVerdict,
       assayVerdict,
       assayPurityVerdict: scorecard.verdict,
       divergent: true,
-      explanation:
-        "Endpoint did not expose sufficient token logprobs for cryptographic purity classification.",
+      explanation,
     };
   }
 
   const divergent = kbfVerdict !== assayVerdict;
   if (divergent && kbfVerdict === "SAME" && assayVerdict === "DIFF") {
+    const detail =
+      diagnostics?.modelIdStatus === "VARIANT_MISMATCH"
+        ? `response model ID mismatch caught (${diagnostics.observedModels.join(", ") || "unknown"})`
+        : diagnostics?.verificationMode === "REFERENCE_DIFFERENTIAL"
+          ? `reference agreement ${(Number(diagnostics.referenceAgreementRate ?? 0) * 100).toFixed(1)}% exposed ${scorecard.verdict}`
+          : `silent ${scorecard.verdict} caught by reference token logprobs`;
     return {
       kbfVerdict,
       assayVerdict,
       assayPurityVerdict: scorecard.verdict,
       divergent: true,
-      explanation: `KBF behavioral checks passed (${kbfVerdict}), missing silent ${scorecard.verdict} caught by token logprobs.`,
+      explanation: `KBF behavioral checks passed (${kbfVerdict}), missing ${detail}.`,
+    };
+  }
+
+  if (diagnostics?.verificationMode === "REFERENCE_DIFFERENTIAL") {
+    return {
+      kbfVerdict,
+      assayVerdict,
+      assayPurityVerdict: scorecard.verdict,
+      divergent,
+      explanation: divergent
+        ? `Behavioral check (${kbfVerdict}) diverged from reference differential verdict (${assayVerdict}).`
+        : `Capability check and reference differential comparison agreed on ${assayVerdict} (${scorecard.verdict}, agreement ${(Number(diagnostics.referenceAgreementRate ?? 0) * 100).toFixed(1)}%).`,
     };
   }
 
@@ -145,93 +238,196 @@ export function compareWithKbfAuditor(
     assayPurityVerdict: scorecard.verdict,
     divergent,
     explanation: divergent
-      ? `Behavioral check (${kbfVerdict}) diverged from Assay logprob verdict (${assayVerdict}).`
-      : `KBF behavioral check and Assay prefill logprob verifier agreed on ${assayVerdict} (${scorecard.verdict}).`,
+      ? `Behavioral check (${kbfVerdict}) diverged from Assay verifier verdict (${assayVerdict}).`
+      : `Capability check and Assay verifier agreed on ${assayVerdict} (${scorecard.verdict}).`,
   };
 }
 
 function normalizeChatCompletionsUrl(rawEndpoint: string): string {
   const trimmed = rawEndpoint.trim().replace(/\/+$/, "");
   if (trimmed.endsWith("/v1/chat/completions")) return trimmed;
+  if (trimmed.endsWith("/v1/completions")) {
+    return `${trimmed.slice(0, -"/v1/completions".length)}/v1/chat/completions`;
+  }
   if (trimmed.endsWith("/v1")) return `${trimmed}/chat/completions`;
   return `${trimmed}/v1/chat/completions`;
 }
 
-function parseOpenAiLogprobs(items: OpenAiTokenLogprob[]): TokenLogprob[] {
-  return items.map((entry, idx) => {
-    const token = entry.token ?? "";
-    const chosenLogprob =
-      typeof entry.logprob === "number" ? entry.logprob : -10;
-    const topList = Array.isArray(entry.top_logprobs) ? entry.top_logprobs : [];
-    const top0 = topList[0];
-    const top1 = topList[1];
-    const top1Token = top0?.token ?? token;
-    const top1Logprob =
-      typeof top0?.logprob === "number" ? top0.logprob : chosenLogprob;
-    const top1Match =
-      topList.length > 0 ? top1Token === token : chosenLogprob > -0.25;
+function normalizeCompletionsUrl(rawEndpoint: string): string {
+  const trimmed = rawEndpoint.trim().replace(/\/+$/, "");
+  if (trimmed.endsWith("/v1/completions")) return trimmed;
+  if (trimmed.endsWith("/v1/chat/completions")) {
+    return `${trimmed.slice(0, -"/v1/chat/completions".length)}/v1/completions`;
+  }
+  if (trimmed.endsWith("/v1")) return `${trimmed}/completions`;
+  return `${trimmed}/v1/completions`;
+}
 
-    let margin = 0;
-    if (top1Match && typeof top1?.logprob === "number") {
-      margin = Number((chosenLogprob - top1.logprob).toFixed(4));
-    } else if (!top1Match) {
-      margin = Number((chosenLogprob - top1Logprob).toFixed(4));
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesExpectedSubstring(
+  response: string,
+  expectedSubstrings: string[],
+): boolean {
+  const lowerResp = response.toLowerCase();
+  return expectedSubstrings.some((needle) => {
+    if (/^\d+$/.test(needle)) {
+      const re = new RegExp(`(?:^|[^\\d])${escapeRegExp(needle)}(?:[^\\d]|$)`);
+      return re.test(lowerResp);
     }
-
-    return {
-      position: idx,
-      token,
-      chosenLogprob: Number(chosenLogprob.toFixed(4)),
-      top1Token,
-      top1Logprob: Number(top1Logprob.toFixed(4)),
-      top1Match,
-      margin,
-    };
+    return lowerResp.includes(needle.toLowerCase());
   });
 }
 
-async function fetchSingleProbe(
+function tokenizeModelSlug(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const withoutVendor = trimmed.includes("/")
+    ? trimmed.slice(trimmed.lastIndexOf("/") + 1)
+    : trimmed;
+  return withoutVendor
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Compare claimed model ID against the vendor-returned `payload.model`. */
+export function checkModelIdBinding(
+  claimedModelId: string,
+  observedModel?: string,
+): ModelIdBindingStatus {
+  const claimedTokens = tokenizeModelSlug(claimedModelId);
+  const observedTokens = tokenizeModelSlug(observedModel ?? "");
+  if (observedTokens.length === 0) return "MISSING";
+  if (claimedTokens.join("-") === observedTokens.join("-")) return "MATCH";
+
+  const claimedSet = new Set(claimedTokens);
+  const observedSet = new Set(observedTokens);
+  const extraObserved = observedTokens.filter((tok) => !claimedSet.has(tok));
+  if (extraObserved.length > 0) return "VARIANT_MISMATCH";
+
+  const missingClaimed = claimedTokens.filter((tok) => !observedSet.has(tok));
+  if (missingClaimed.length > 0) return "UNDERSPECIFIED";
+
+  return "MATCH";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryDelayMs(res: Response, attempt: number): number {
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(5_000, Math.ceil(seconds * 1000));
+    }
+  }
+  return Math.min(5_000, 500 * 2 ** attempt);
+}
+
+async function fetchWithRetry(
   url: string,
+  init: RequestInit,
+  maxRetries: number,
+): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    const res = await fetch(url, init);
+    if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
+      const delayMs = parseRetryDelayMs(res, attempt);
+      attempt += 1;
+      await sleep(delayMs);
+      continue;
+    }
+    return res;
+  }
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const limit = Math.max(1, Math.floor(concurrency));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) return;
+      results[idx] = await worker(items[idx]);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => runWorker()),
+  );
+  return results;
+}
+
+async function fetchChatProbe(
+  url: string,
+  modelId: string,
   probe: LiveProbePrompt,
-  ctx: Aip3VerifierContext,
-): Promise<{ trace: SampleTrace; hasLogprobs: boolean }> {
+  options: {
+    apiKey?: string;
+    timeoutMs: number;
+    maxRetries: number;
+    requestLogprobs: boolean;
+    label: string;
+  },
+): Promise<EndpointProbeOutcome> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
-  if (ctx.apiKey) {
-    headers.Authorization = `Bearer ${ctx.apiKey}`;
+  if (options.apiKey) {
+    headers.Authorization = `Bearer ${options.apiKey}`;
   }
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers,
-    signal: AbortSignal.timeout(ctx.timeoutMs ?? 30_000),
-    body: JSON.stringify({
-      model: ctx.modelId,
-      messages: [{ role: "user", content: probe.prompt }],
-      temperature: 0,
-      max_tokens: 256,
-      logprobs: true,
-      top_logprobs: 5,
-    }),
-  });
+  const bodyPayload: Record<string, unknown> = {
+    model: modelId,
+    messages: [{ role: "user", content: probe.prompt }],
+    temperature: 0,
+    max_tokens: 256,
+  };
+  if (options.requestLogprobs) {
+    bodyPayload.logprobs = true;
+    bodyPayload.top_logprobs = 5;
+  }
+
+  const res = await fetchWithRetry(
+    url,
+    {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(options.timeoutMs),
+      body: JSON.stringify(bodyPayload),
+    },
+    options.maxRetries,
+  );
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
     throw new Error(
-      `Seller endpoint returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 160)}` : ""}`,
+      `${options.label} endpoint returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 160)}` : ""}`,
     );
   }
 
   const payload = (await res.json()) as OpenAiChatResponse;
   const choice = payload.choices?.[0];
-  const response =
-    choice?.message?.content?.trim() ||
-    choice?.message?.reasoning_content?.trim() ||
-    "";
-  const lowerResp = response.toLowerCase();
-  const capabilityProbePassed = probe.expectedSubstrings.some((needle) =>
-    lowerResp.includes(needle.toLowerCase()),
+  const contentText = choice?.message?.content?.trim() || "";
+  const reasoningText = choice?.message?.reasoning_content?.trim() || "";
+  const response = contentText || reasoningText;
+  const reasoningPresent = reasoningText.length > 0;
+  const capabilityProbePassed = matchesExpectedSubstring(
+    response,
+    probe.expectedSubstrings,
   );
 
   const rawContentLogprobs = choice?.logprobs?.content;
@@ -239,36 +435,461 @@ async function fetchSingleProbe(
     Array.isArray(rawContentLogprobs) && rawContentLogprobs.length > 0;
 
   return {
+    probe,
+    observedModel: payload.model?.trim() || undefined,
+    response,
+    reasoningPresent,
+    capabilityProbePassed,
     hasLogprobs,
-    trace: {
-      sampleId: probe.id,
-      samplingClass: "greedy",
-      prompt: probe.prompt,
-      response,
-      capabilityProbePassed,
-      tokens: hasLogprobs ? parseOpenAiLogprobs(rawContentLogprobs) : [],
-    },
   };
 }
 
+function parseCompletionEchoLogprobs(
+  payload: OpenAiCompletionResponse,
+  promptPrefixLength: number,
+): TokenLogprob[] | null {
+  const lp = payload.choices?.[0]?.logprobs;
+  if (!lp || !Array.isArray(lp.tokens) || lp.tokens.length === 0) {
+    return null;
+  }
+
+  const tokens = lp.tokens;
+  const tokenLogprobs = Array.isArray(lp.token_logprobs) ? lp.token_logprobs : [];
+  const topLogprobs = Array.isArray(lp.top_logprobs) ? lp.top_logprobs : [];
+  const offsets = Array.isArray(lp.text_offset) ? lp.text_offset : [];
+
+  const parsed: TokenLogprob[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (offsets.length > i && offsets[i] < promptPrefixLength) {
+      continue;
+    }
+    const chosenLogprob = tokenLogprobs[i];
+    if (typeof chosenLogprob !== "number" || !Number.isFinite(chosenLogprob)) {
+      continue;
+    }
+
+    const token = tokens[i] ?? "";
+    const topDict = topLogprobs[i];
+    const sortedTop =
+      topDict && typeof topDict === "object"
+        ? Object.entries(topDict).sort((a, b) => b[1] - a[1])
+        : [];
+    const top0 = sortedTop[0];
+    const top1 = sortedTop[1];
+    const top1Token = top0 ? top0[0] : token;
+    const top1Logprob = top0 ? top0[1] : chosenLogprob;
+    const top1Match = sortedTop.length > 0 ? top1Token === token : chosenLogprob > -0.25;
+
+    let margin = 0;
+    if (top1Match && top1) {
+      margin = Number((chosenLogprob - top1[1]).toFixed(4));
+    } else if (!top1Match) {
+      margin = Number((chosenLogprob - top1Logprob).toFixed(4));
+    }
+
+    parsed.push({
+      position: parsed.length,
+      token,
+      chosenLogprob: Number(chosenLogprob.toFixed(4)),
+      top1Token,
+      top1Logprob: Number(top1Logprob.toFixed(4)),
+      top1Match,
+      margin,
+    });
+  }
+
+  return parsed.length > 0 ? parsed : null;
+}
+
+async function scoreCompletionPrefillOnReference(
+  completionsUrl: string,
+  refModelId: string,
+  prompt: string,
+  targetResponse: string,
+  options: { apiKey?: string; timeoutMs: number; maxRetries: number },
+): Promise<TokenLogprob[] | null> {
+  if (!targetResponse.trim()) return null;
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (options.apiKey) {
+    headers.Authorization = `Bearer ${options.apiKey}`;
+  }
+
+  const promptPrefix = `${prompt}\n`;
+  const fullPrompt = `${promptPrefix}${targetResponse}`;
+
+  const res = await fetchWithRetry(
+    completionsUrl,
+    {
+      method: "POST",
+      headers,
+      signal: AbortSignal.timeout(options.timeoutMs),
+      body: JSON.stringify({
+        model: refModelId,
+        prompt: fullPrompt,
+        max_tokens: 0,
+        echo: true,
+        logprobs: 5,
+      }),
+    },
+    options.maxRetries,
+  );
+
+  if (!res.ok) return null;
+  const payload = (await res.json().catch(() => null)) as
+    | OpenAiCompletionResponse
+    | null;
+  if (!payload) return null;
+  return parseCompletionEchoLogprobs(payload, promptPrefix.length);
+}
+
+function tokenizeAgreement(text: string): string[] {
+  return text.toLowerCase().match(/[a-z0-9_]+|[^\s\w]/g) ?? [];
+}
+
+function computeMultisetDice(a: string[], b: string[]): number {
+  if (a.length === 0 && b.length === 0) return 1;
+  if (a.length === 0 || b.length === 0) return 0;
+
+  const countsA = new Map<string, number>();
+  for (const item of a) {
+    countsA.set(item, (countsA.get(item) ?? 0) + 1);
+  }
+  let intersection = 0;
+  for (const item of b) {
+    const count = countsA.get(item) ?? 0;
+    if (count > 0) {
+      intersection += 1;
+      countsA.set(item, count - 1);
+    }
+  }
+  return (2 * intersection) / (a.length + b.length);
+}
+
+/** Measure normalized prefix + n-gram agreement between reference and target outputs. */
+export function computeTextAgreement(refText: string, targetText: string): number {
+  const normRef = refText.trim().replace(/\s+/g, " ");
+  const normTarget = targetText.trim().replace(/\s+/g, " ");
+  if (!normRef && !normTarget) return 1;
+  if (!normRef || !normTarget) return 0;
+  if (normRef.toLowerCase() === normTarget.toLowerCase()) return 1;
+
+  const refTokens = tokenizeAgreement(normRef);
+  const targetTokens = tokenizeAgreement(normTarget);
+  if (refTokens.length === 0 || targetTokens.length === 0) return 0;
+
+  let commonPrefix = 0;
+  const minLen = Math.min(refTokens.length, targetTokens.length);
+  while (
+    commonPrefix < minLen &&
+    refTokens[commonPrefix] === targetTokens[commonPrefix]
+  ) {
+    commonPrefix += 1;
+  }
+  const prefixAgreement = commonPrefix / Math.max(refTokens.length, targetTokens.length);
+
+  let ngramDice: number;
+  if (refTokens.length >= 2 && targetTokens.length >= 2) {
+    const refBigrams = refTokens
+      .slice(0, -1)
+      .map((t, i) => `${t}\u0000${refTokens[i + 1]}`);
+    const targetBigrams = targetTokens
+      .slice(0, -1)
+      .map((t, i) => `${t}\u0000${targetTokens[i + 1]}`);
+    ngramDice = computeMultisetDice(refBigrams, targetBigrams);
+  } else {
+    ngramDice = computeMultisetDice(refTokens, targetTokens);
+  }
+
+  return Number((0.35 * prefixAgreement + 0.65 * ngramDice).toFixed(6));
+}
+
+function summarizeModelIdStatus(
+  claimedModelId: string,
+  observedModels: string[],
+): ModelIdBindingStatus {
+  if (observedModels.length === 0) return "MISSING";
+  const statuses = observedModels.map((m) => checkModelIdBinding(claimedModelId, m));
+  if (statuses.includes("VARIANT_MISMATCH")) return "VARIANT_MISMATCH";
+  if (statuses.includes("UNDERSPECIFIED")) return "UNDERSPECIFIED";
+  if (statuses.includes("MATCH")) return "MATCH";
+  return "MISSING";
+}
+
+function previewText(text: string): string {
+  const cleaned = text.trim().replace(/\s+/g, " ");
+  return cleaned.length > 96 ? `${cleaned.slice(0, 93)}...` : cleaned;
+}
+
+function buildDiagnosticsFindings(params: {
+  verificationMode: LiveVerificationMode;
+  modelIdStatus: ModelIdBindingStatus;
+  observedModels: string[];
+  claimedModelId: string;
+  capabilityPassed: boolean;
+  selfReportedLogprobsIgnored: boolean;
+  reasoningParity?: ReasoningParityStatus;
+  referenceAgreementRate?: number;
+}): string[] {
+  const findings: string[] = [];
+
+  if (params.modelIdStatus === "VARIANT_MISMATCH") {
+    findings.push(
+      `Model ID mismatch: claimed '${params.claimedModelId}' but endpoint returned '${params.observedModels.join(", ")}'.`,
+    );
+  } else if (params.modelIdStatus === "UNDERSPECIFIED") {
+    findings.push(
+      `Response returned generic model slug '${params.observedModels.join(", ")}' without full variant qualifiers.`,
+    );
+  } else if (params.modelIdStatus === "MISSING") {
+    findings.push("Endpoint omitted the top-level response 'model' field.");
+  }
+
+  if (!params.capabilityPassed) {
+    findings.push("Target failed one or more deterministic capability checks.");
+  }
+
+  if (params.selfReportedLogprobsIgnored) {
+    findings.push(
+      "Seller-reported greedy logprobs were ignored as standalone proof (under temperature=0 a surrogate always matches its own top-1 token).",
+    );
+  }
+
+  if (params.reasoningParity === "MISSING_ON_TARGET") {
+    findings.push(
+      "Reference returned reasoning traces ('reasoning_content'), while target omitted reasoning.",
+    );
+  } else if (params.reasoningParity === "EXTRA_ON_TARGET") {
+    findings.push(
+      "Target emitted reasoning traces while reference did not.",
+    );
+  }
+
+  if (
+    params.verificationMode === "REFERENCE_DIFFERENTIAL" &&
+    typeof params.referenceAgreementRate === "number"
+  ) {
+    findings.push(
+      `Reference differential text agreement: ${(params.referenceAgreementRate * 100).toFixed(1)}%.`,
+    );
+  }
+
+  if (params.verificationMode === "UNANCHORED_PREFLIGHT" && params.modelIdStatus !== "VARIANT_MISMATCH" && params.capabilityPassed) {
+    findings.push(
+      "Provide --reference-url to anchor prefill logprobs or plain-text differential scoring.",
+    );
+  }
+
+  return findings;
+}
+
 /**
- * Probe any live AntSeed or OpenAI-compatible `/v1/chat/completions` seller endpoint,
- * score token logprob purity, sign an Ed25519 JCS scorecard, and compare against KBF.
+ * Probe any live AntSeed or OpenAI-compatible endpoint sequentially, verify response
+ * metadata & capability correctness, optionally anchor against a trusted reference
+ * endpoint (teacher-forced prefill or differential agreement), and sign an Ed25519 scorecard.
  */
 export async function probeOpenAiCompatibleEndpoint(
   ctx: Aip3VerifierContext,
 ): Promise<Aip3AuditResult> {
   const startedAt = Date.now();
   const windowStart = Math.floor(startedAt / 1000);
-  const url = normalizeChatCompletionsUrl(ctx.sellerEndpoint);
-  const providerEns = ctx.providerEns?.trim() || "live-seller.providers.assay.eth";
+  const sellerUrl = normalizeChatCompletionsUrl(ctx.sellerEndpoint);
+  const providerEns =
+    ctx.providerEns?.trim() || "live-seller.providers.assay.eth";
+  const timeoutMs = ctx.timeoutMs ?? 30_000;
+  const concurrency = ctx.concurrency ?? 1;
+  const maxRetries = ctx.maxRetries ?? 2;
 
-  const results = await Promise.all(
-    DEFAULT_LIVE_PROBES.map((probe) => fetchSingleProbe(url, probe, ctx)),
+  const targetOutcomes = await runWithConcurrency(
+    DEFAULT_LIVE_PROBES,
+    concurrency,
+    (probe) =>
+      fetchChatProbe(sellerUrl, ctx.modelId, probe, {
+        apiKey: ctx.apiKey,
+        timeoutMs,
+        maxRetries,
+        requestLogprobs: true,
+        label: "Seller",
+      }),
   );
-  const logprobsSupported = results.some((r) => r.hasLogprobs);
-  const windowEnd = Math.floor(Date.now() / 1000);
 
+  const logprobsSupported = targetOutcomes.some((o) => o.hasLogprobs);
+  const observedModels = Array.from(
+    new Set(
+      targetOutcomes
+        .map((o) => o.observedModel)
+        .filter((m): m is string => Boolean(m)),
+    ),
+  );
+  const modelIdStatus = summarizeModelIdStatus(ctx.modelId, observedModels);
+  const targetReasoningTraces = targetOutcomes.filter(
+    (o) => o.reasoningPresent,
+  ).length;
+  const targetCapabilityPassed = targetOutcomes.every(
+    (o) => o.capabilityProbePassed,
+  );
+
+  let verificationMode: LiveVerificationMode = "UNANCHORED_PREFLIGHT";
+  let referenceReasoningTraces: number | undefined;
+  let reasoningParity: ReasoningParityStatus | undefined;
+  let referenceAgreementRate: number | undefined;
+  let exactMatchRate: number | undefined;
+
+  const probeSummaries: LiveProbeSampleSummary[] = targetOutcomes.map((o) => ({
+    sampleId: o.probe.id,
+    capabilityPassed: o.capabilityProbePassed,
+    observedModel: o.observedModel,
+    reasoningPresent: o.reasoningPresent,
+    targetPreview: previewText(o.response),
+  }));
+
+  let samples: SampleTrace[] = targetOutcomes.map((o) => ({
+    sampleId: o.probe.id,
+    samplingClass: "greedy",
+    prompt: o.probe.prompt,
+    response: o.response,
+    capabilityProbePassed: o.capabilityProbePassed,
+    // Never treat seller-reported greedy logprobs as proof without a reference model.
+    tokens: [],
+  }));
+
+  let differentialVerdictOverride: AuditVerdict | null = null;
+  let referenceMinTokens = 6;
+
+  if (ctx.referenceEndpoint?.trim()) {
+    const refEndpoint = ctx.referenceEndpoint.trim();
+    const refModelId = ctx.referenceModelId?.trim() || ctx.modelId;
+    const trimmedRef = refEndpoint.replace(/\/+$/, "");
+    const requestedMode = ctx.referenceMode ?? "auto";
+
+    let tryPrefill =
+      requestedMode === "prefill" ||
+      (requestedMode === "auto" &&
+        !trimmedRef.endsWith("/v1/chat/completions"));
+    let prefillTokensBySample: Array<TokenLogprob[] | null> | null = null;
+
+    if (tryPrefill && requestedMode !== "differential") {
+      const refCompletionsUrl = normalizeCompletionsUrl(refEndpoint);
+      const firstScored = await scoreCompletionPrefillOnReference(
+        refCompletionsUrl,
+        refModelId,
+        targetOutcomes[0].probe.prompt,
+        targetOutcomes[0].response,
+        { apiKey: ctx.referenceApiKey, timeoutMs, maxRetries },
+      );
+
+      if (firstScored && firstScored.length > 0) {
+        const restScored = await runWithConcurrency(
+          targetOutcomes.slice(1),
+          concurrency,
+          (o) =>
+            scoreCompletionPrefillOnReference(
+              refCompletionsUrl,
+              refModelId,
+              o.probe.prompt,
+              o.response,
+              { apiKey: ctx.referenceApiKey, timeoutMs, maxRetries },
+            ),
+        );
+        const allScored = [firstScored, ...restScored];
+        const totalRefTokens = allScored.reduce(
+          (sum, list) => sum + (list?.length ?? 0),
+          0,
+        );
+        if (totalRefTokens > 0) {
+          prefillTokensBySample = allScored;
+          verificationMode = "REFERENCE_PREFILL";
+          samples = targetOutcomes.map((o, idx) => ({
+            sampleId: o.probe.id,
+            samplingClass: "greedy",
+            prompt: o.probe.prompt,
+            response: o.response,
+            capabilityProbePassed: o.capabilityProbePassed,
+            tokens: prefillTokensBySample?.[idx] ?? [],
+          }));
+        }
+      } else if (requestedMode === "prefill") {
+        // Explicit prefill requested but reference did not return echo logprobs -> fail closed.
+        verificationMode = "REFERENCE_PREFILL";
+      }
+    }
+
+    if (
+      verificationMode !== "REFERENCE_PREFILL" &&
+      requestedMode !== "prefill"
+    ) {
+      verificationMode = "REFERENCE_DIFFERENTIAL";
+      const refChatUrl = normalizeChatCompletionsUrl(refEndpoint);
+      const refOutcomes = await runWithConcurrency(
+        DEFAULT_LIVE_PROBES,
+        concurrency,
+        (probe) =>
+          fetchChatProbe(refChatUrl, refModelId, probe, {
+            apiKey: ctx.referenceApiKey,
+            timeoutMs,
+            maxRetries,
+            requestLogprobs: false,
+            label: "Reference",
+          }),
+      );
+
+      referenceReasoningTraces = refOutcomes.filter(
+        (o) => o.reasoningPresent,
+      ).length;
+      if (referenceReasoningTraces > 0 && targetReasoningTraces === 0) {
+        reasoningParity = "MISSING_ON_TARGET";
+      } else if (referenceReasoningTraces === 0 && targetReasoningTraces > 0) {
+        reasoningParity = "EXTRA_ON_TARGET";
+      } else {
+        reasoningParity = "MATCH";
+      }
+
+      const agreements = targetOutcomes.map((targetOut, idx) => {
+        const refOut = refOutcomes[idx];
+        const score = computeTextAgreement(refOut.response, targetOut.response);
+        probeSummaries[idx].referencePreview = previewText(refOut.response);
+        probeSummaries[idx].agreementScore = score;
+        return score;
+      });
+
+      const exactCount = targetOutcomes.filter((targetOut, idx) => {
+        const a = targetOut.response.trim().replace(/\s+/g, " ").toLowerCase();
+        const b = refOutcomes[idx].response
+          .trim()
+          .replace(/\s+/g, " ")
+          .toLowerCase();
+        return a.length > 0 && a === b;
+      }).length;
+
+      referenceAgreementRate = Number(
+        (
+          agreements.reduce((sum, score) => sum + score, 0) / agreements.length
+        ).toFixed(6),
+      );
+      exactMatchRate = Number((exactCount / targetOutcomes.length).toFixed(6));
+
+      const refCapabilityPassed = refOutcomes.every(
+        (o) => o.capabilityProbePassed,
+      );
+      if (
+        modelIdStatus === "VARIANT_MISMATCH" ||
+        (refCapabilityPassed && !targetCapabilityPassed) ||
+        !targetCapabilityPassed ||
+        referenceAgreementRate < 0.45
+      ) {
+        differentialVerdictOverride = "MODEL_SWAP";
+      } else if (referenceAgreementRate < 0.8) {
+        differentialVerdictOverride = "QUANT_DRIFT";
+      } else {
+        differentialVerdictOverride = "CONSISTENT";
+      }
+      referenceMinTokens = 0;
+    }
+  }
+
+  const windowEnd = Math.floor(Date.now() / 1000);
   const bundle: EvidenceBundle = {
     providerEns,
     claimedModelId: ctx.modelId,
@@ -277,15 +898,47 @@ export async function probeOpenAiCompatibleEndpoint(
     windowStart,
     windowEnd,
     calibration: {
-      greedy: { ...DEMO_CALIBRATION.greedy, minTokens: 6 },
+      greedy: { ...DEMO_CALIBRATION.greedy, minTokens: referenceMinTokens },
       sampled: DEMO_CALIBRATION.sampled,
     },
-    samples: results.map((r) => r.trace),
+    samples,
   };
 
-  const scorecard = scoreEvidenceBundle(bundle, {
+  let scorecard = scoreEvidenceBundle(bundle, {
     auditorId: "assay-prefill-verifier.auditors.assay.eth",
   });
+
+  if (differentialVerdictOverride) {
+    scorecard = { ...scorecard, verdict: differentialVerdictOverride };
+  } else if (modelIdStatus === "VARIANT_MISMATCH") {
+    scorecard = { ...scorecard, verdict: "MODEL_SWAP" };
+  }
+
+  const findings = buildDiagnosticsFindings({
+    verificationMode,
+    modelIdStatus,
+    observedModels,
+    claimedModelId: ctx.modelId,
+    capabilityPassed: targetCapabilityPassed,
+    selfReportedLogprobsIgnored: logprobsSupported,
+    reasoningParity,
+    referenceAgreementRate,
+  });
+
+  const diagnostics: LiveProbeDiagnostics = {
+    verificationMode,
+    observedModels,
+    modelIdStatus,
+    targetReasoningTraces,
+    referenceReasoningTraces,
+    reasoningParity,
+    referenceAgreementRate,
+    exactMatchRate,
+    selfReportedLogprobsIgnored: logprobsSupported,
+    probeSummaries,
+    findings,
+  };
+
   const keypair = generateEd25519Keypair();
   const { scorecardSha256, signatureHex } = signScorecardEd25519(
     scorecard,
@@ -299,7 +952,7 @@ export async function probeOpenAiCompatibleEndpoint(
     ctx.modelId,
     windowEnd,
   );
-  const comparison = compareWithKbfAuditor(scorecard);
+  const comparison = compareWithKbfAuditor(scorecard, diagnostics);
 
   return {
     verifierId: "assay-prefill-verifier",
@@ -312,6 +965,7 @@ export async function probeOpenAiCompatibleEndpoint(
     ed25519PublicKeyPem: keypair.publicKeyPem,
     claims,
     comparison,
+    diagnostics,
   };
 }
 

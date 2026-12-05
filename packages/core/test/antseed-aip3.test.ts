@@ -2,7 +2,9 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import {
+  checkModelIdBinding,
   compareWithKbfAuditor,
+  computeTextAgreement,
   createAssayAip3Verifier,
   createDemoEvidenceBundles,
   scoreEvidenceBundle,
@@ -12,8 +14,13 @@ function makeOpenAiPayload(
   answer: string,
   top1MatchRatio: number,
   chosenLogprob: number,
-  includeLogprobs = true,
+  options: {
+    includeLogprobs?: boolean;
+    model?: string;
+    reasoningContent?: string;
+  } = {},
 ) {
+  const includeLogprobs = options.includeLogprobs ?? true;
   const tokenCount = 4;
   const contentLogprobs = Array.from({ length: tokenCount }, (_, idx) => {
     const isMatch = idx / tokenCount < top1MatchRatio;
@@ -36,58 +43,63 @@ function makeOpenAiPayload(
   return {
     id: "chatcmpl-test",
     object: "chat.completion",
+    model: options.model,
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: answer },
+        message: {
+          role: "assistant",
+          content: answer,
+          ...(options.reasoningContent
+            ? { reasoning_content: options.reasoningContent }
+            : {}),
+        },
         logprobs: includeLogprobs ? { content: contentLogprobs } : null,
       },
     ],
   };
 }
 
-async function withMockSeller(
-  mode: "honest" | "quantized" | "no_logprobs" | "reasoning_only_no_logprobs",
+function answerForPrompt(
+  prompt: string,
+  variant: "exact" | "wrong_gcd" | "drifted" | "swapped" = "exact",
+): string {
+  if (variant === "wrong_gcd" && prompt.includes("gcd(84, 30)")) {
+    return "The result is 12.";
+  }
+  if (variant === "swapped") {
+    if (prompt.includes("gcd(84, 30)")) return "About six or maybe another factor.";
+    if (prompt.includes("binary search")) return "Usually fast, something like O(log n) steps.";
+    if (prompt.includes("13 << 2")) return "Bitwise shift gives 52 overall.";
+    return "Collisions are stored cleanly inside dynamic arrays per slot.";
+  }
+  if (prompt.includes("gcd(84, 30)")) {
+    return variant === "drifted" ? "The integer result is 6" : "The integer result is 6.";
+  }
+  if (prompt.includes("binary search")) {
+    return variant === "drifted"
+      ? "Binary search has O(log n) time complexity."
+      : "Binary search runs in O(log n) time.";
+  }
+  if (prompt.includes("13 << 2")) {
+    return variant === "drifted"
+      ? "13 << 2 equals 52 in binary arithmetic."
+      : "13 << 2 equals 52 in decimal.";
+  }
+  return variant === "drifted"
+    ? "Each hash bucket points to a linked list node chain containing every key whose hash maps to that specific bucket."
+    : "Each hash bucket stores a linked list of entries, so keys colliding on the same index are appended to that bucket's chain.";
+}
+
+async function withHttpServer(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse, rawBody: string) => void,
   fn: (baseUrl: string) => Promise<void>,
 ) {
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-        messages?: Array<{ content?: string }>;
-        max_tokens?: number;
-      };
-      const prompt = body.messages?.[0]?.content ?? "";
-      let answer = "6";
-      if (prompt.includes("binary search")) answer = "O(log n)";
-      else if (prompt.includes("13 << 2")) answer = "52";
-
-      const payload =
-        mode === "honest"
-          ? makeOpenAiPayload(answer, 1.0, -0.07, true)
-          : mode === "quantized"
-            ? makeOpenAiPayload(answer, 0.25, -0.82, true)
-            : mode === "reasoning_only_no_logprobs"
-              ? {
-                  id: "chatcmpl-reason",
-                  object: "chat.completion",
-                  choices: [
-                    {
-                      index: 0,
-                      message: {
-                        role: "assistant",
-                        content: (body.max_tokens ?? 0) >= 256 ? answer : "",
-                        reasoning_content: `Reasoning trace leading to ${answer}`,
-                      },
-                      logprobs: null,
-                    },
-                  ],
-                }
-              : makeOpenAiPayload(answer, 1.0, -0.07, false);
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(payload));
+      handler(req, res, Buffer.concat(chunks).toString("utf8"));
     });
   });
 
@@ -100,7 +112,7 @@ async function withMockSeller(
   }
 }
 
-describe("@assay/core AntSeed AIP-3 adapter & live HTTP probe", () => {
+describe("@assay/core live verifier & AIP-3 adapter", () => {
   it("flags divergence when KBF behavioral checks pass on a QUANT_DRIFT host", () => {
     const bundles = createDemoEvidenceBundles();
     const honestCard = scoreEvidenceBundle(bundles[0]);
@@ -124,65 +136,351 @@ describe("@assay/core AntSeed AIP-3 adapter & live HTTP probe", () => {
     expect(swapCmp.divergent).toBe(false);
   });
 
-  it("audits a live honest AntSeed seller over HTTP as SAME / CONSISTENT", async () => {
-    const verifier = createAssayAip3Verifier();
-    await withMockSeller("honest", async (url) => {
-      const res = await verifier.runAudit({
-        modelId: "Qwen/Qwen2.5-1.5B-Instruct",
-        sellerEndpoint: url,
-        providerEns: "honest-seller.providers.assay.eth",
-      });
-      expect(res.verifierId).toBe("assay-prefill-verifier");
-      expect(res.logprobsSupported).toBe(true);
-      expect(res.verdict).toBe("SAME");
-      expect(res.scorecard.verdict).toBe("CONSISTENT");
-      expect(res.claims["audit.signature"]).toBe(true);
-      expect(res.claims["audit.consistent"]).toBe(true);
-      expect(res.comparison.divergent).toBe(false);
-    });
+  it("checks response model ID binding accurately across match, underspecified, and swap cases", () => {
+    expect(
+      checkModelIdBinding(
+        "zai-org/glm-5.3-flash-uncensored",
+        "z-ai/glm-5-3-flash-uncensored",
+      ),
+    ).toBe("MATCH");
+    expect(
+      checkModelIdBinding(
+        "zai-org/glm-5.3-flash-uncensored",
+        "zai-org/glm-5.3-flash-abliterated",
+      ),
+    ).toBe("VARIANT_MISMATCH");
+    expect(
+      checkModelIdBinding("zai-org/glm-5.3-flash-uncensored", "glm-uncensored"),
+    ).toBe("UNDERSPECIFIED");
+    expect(checkModelIdBinding("zai-org/glm-5.3-flash-uncensored", undefined)).toBe(
+      "MISSING",
+    );
   });
 
-  it("catches silent quantization on a live HTTP seller that passes capability probes", async () => {
+  it("refuses to award CONSISTENT from self-reported greedy logprobs alone", async () => {
     const verifier = createAssayAip3Verifier();
-    await withMockSeller("quantized", async (url) => {
-      const res = await verifier.runAudit({
-        modelId: "Qwen/Qwen2.5-1.5B-Instruct",
-        sellerEndpoint: url,
-        providerEns: "q4-seller.providers.assay.eth",
-      });
-      expect(res.logprobsSupported).toBe(true);
-      expect(res.verdict).toBe("DIFF");
-      expect(res.scorecard.verdict).toBe("QUANT_DRIFT");
-      expect(res.comparison.kbfVerdict).toBe("SAME");
-      expect(res.comparison.assayVerdict).toBe("DIFF");
-      expect(res.comparison.divergent).toBe(true);
-    });
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.12, {
+          includeLogprobs: true,
+          model: "Qwen/Qwen2.5-1.5B-Instruct",
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (url) => {
+        const res = await verifier.runAudit({
+          modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+          sellerEndpoint: url,
+          providerEns: "self-reported-only.providers.assay.eth",
+        });
+        expect(res.logprobsSupported).toBe(true);
+        expect(res.diagnostics.verificationMode).toBe("UNANCHORED_PREFLIGHT");
+        expect(res.diagnostics.selfReportedLogprobsIgnored).toBe(true);
+        expect(res.diagnostics.modelIdStatus).toBe("MATCH");
+        expect(res.verdict).toBe("UNDETERMINED");
+        expect(res.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
+        expect(res.claims["audit.consistent"]).toBe(false);
+      },
+    );
   });
 
-  it("fails closed with UNDETERMINED when a seller omits token logprobs", async () => {
+  it("catches wrong capability answer (gcd=12) as MODEL_SWAP even when self-reported logprobs are greedy", async () => {
     const verifier = createAssayAip3Verifier();
-    await withMockSeller("no_logprobs", async (url) => {
-      const res = await verifier.runAudit({
-        modelId: "Qwen/Qwen2.5-1.5B-Instruct",
-        sellerEndpoint: url,
-      });
-      expect(res.logprobsSupported).toBe(false);
-      expect(res.verdict).toBe("UNDETERMINED");
-      expect(res.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
-    });
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "wrong_gcd");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.149, {
+          includeLogprobs: true,
+          model: "zai-org/glm-5.3-flash-uncensored",
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (url) => {
+        const res = await verifier.runAudit({
+          modelId: "zai-org/glm-5.3-flash-uncensored",
+          sellerEndpoint: url,
+        });
+        expect(res.scorecard.capabilityProbePassed).toBe(false);
+        expect(res.verdict).toBe("DIFF");
+        expect(res.scorecard.verdict).toBe("MODEL_SWAP");
+      },
+    );
   });
 
-  it("allocates 256-token budget for reasoning_content models and passes capability check", async () => {
+  it("catches advertised-vs-returned model ID mismatch without needing logprobs", async () => {
     const verifier = createAssayAip3Verifier();
-    await withMockSeller("reasoning_only_no_logprobs", async (url) => {
-      const res = await verifier.runAudit({
-        modelId: "zai-org/glm-5.3-flash-uncensored",
-        sellerEndpoint: url,
-      });
-      expect(res.logprobsSupported).toBe(false);
-      expect(res.scorecard.capabilityProbePassed).toBe(true);
-      expect(res.comparison.kbfVerdict).toBe("SAME");
-      expect(res.verdict).toBe("UNDETERMINED");
-    });
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.08, {
+          includeLogprobs: false,
+          model: "glm-5.3-flash-abliterated",
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (url) => {
+        const res = await verifier.runAudit({
+          modelId: "zai-org/glm-5.3-flash-uncensored",
+          sellerEndpoint: url,
+        });
+        expect(res.diagnostics.modelIdStatus).toBe("VARIANT_MISMATCH");
+        expect(res.diagnostics.observedModels).toEqual(["glm-5.3-flash-abliterated"]);
+        expect(res.verdict).toBe("DIFF");
+        expect(res.scorecard.verdict).toBe("MODEL_SWAP");
+      },
+    );
+  });
+
+  it("probes sequentially to respect strict concurrency=1 caps and retries transient 429s", async () => {
+    const verifier = createAssayAip3Verifier();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        calls += 1;
+
+        setTimeout(() => {
+          try {
+            if (inFlight > 1 || calls === 1) {
+              res.writeHead(429, {
+                "Content-Type": "application/json",
+                "Retry-After": "0.05",
+              });
+              res.end(JSON.stringify({ error: "rate limited" }));
+              return;
+            }
+            const body = JSON.parse(rawBody) as {
+              messages?: Array<{ content?: string }>;
+            };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+            const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "zai-org/glm-5.3-flash-uncensored",
+              reasoningContent: `Step-by-step reasoning -> ${answer}`,
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          } finally {
+            inFlight -= 1;
+          }
+        }, 15);
+      },
+      async (url) => {
+        const res = await verifier.runAudit({
+          modelId: "zai-org/glm-5.3-flash-uncensored",
+          sellerEndpoint: url,
+          maxRetries: 2,
+        });
+        expect(maxInFlight).toBe(1);
+        expect(calls).toBe(5);
+        expect(res.scorecard.capabilityProbePassed).toBe(true);
+        expect(res.diagnostics.targetReasoningTraces).toBe(4);
+      },
+    );
+  });
+
+  it("runs REFERENCE_DIFFERENTIAL without logprobs on either side for honest, drifted, and reasoning-missing targets", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+          includeLogprobs: false,
+          model: "zai-org/glm-5.3-flash-uncensored",
+          reasoningContent: `Chain-of-thought -> ${answer}`,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (referenceUrl) => {
+        // 1. Honest matching target (no logprobs exposed on either side)
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as {
+              messages?: Array<{ content?: string }>;
+            };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+            const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "z-ai/glm-5-3-flash-uncensored",
+              reasoningContent: `Chain-of-thought -> ${answer}`,
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          },
+          async (honestTargetUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              sellerEndpoint: honestTargetUrl,
+              referenceEndpoint: `${referenceUrl}/v1/chat/completions`,
+            });
+            expect(res.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
+            expect(res.diagnostics.referenceAgreementRate).toBe(1);
+            expect(res.diagnostics.exactMatchRate).toBe(1);
+            expect(res.diagnostics.reasoningParity).toBe("MATCH");
+            expect(res.verdict).toBe("SAME");
+            expect(res.scorecard.verdict).toBe("CONSISTENT");
+          },
+        );
+
+        // 2. Drifted target with reasoning turned off -> QUANT_DRIFT + MISSING_ON_TARGET
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as {
+              messages?: Array<{ content?: string }>;
+            };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "drifted");
+            const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "zai-org/glm-5.3-flash-uncensored",
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          },
+          async (driftedTargetUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              sellerEndpoint: driftedTargetUrl,
+              referenceEndpoint: referenceUrl,
+            });
+            expect(res.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
+            expect(res.diagnostics.reasoningParity).toBe("MISSING_ON_TARGET");
+            expect(res.diagnostics.referenceAgreementRate).toBeLessThan(0.8);
+            expect(res.diagnostics.referenceAgreementRate).toBeGreaterThanOrEqual(0.45);
+            expect(res.verdict).toBe("DIFF");
+            expect(res.scorecard.verdict).toBe("QUANT_DRIFT");
+          },
+        );
+
+        // 3. Swapped target -> MODEL_SWAP when agreement collapses below 0.45
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as {
+              messages?: Array<{ content?: string }>;
+            };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "swapped");
+            const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "zai-org/glm-5.3-flash-uncensored",
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(payload));
+          },
+          async (swappedTargetUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              sellerEndpoint: swappedTargetUrl,
+              referenceEndpoint: referenceUrl,
+            });
+            expect(res.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
+            expect(res.diagnostics.referenceAgreementRate).toBeLessThan(0.45);
+            expect(res.verdict).toBe("DIFF");
+            expect(res.scorecard.verdict).toBe("MODEL_SWAP");
+          },
+        );
+      },
+    );
+
+    expect(computeTextAgreement("exact match", "exact match")).toBe(1);
+  });
+
+  it("scores target plain-text outputs under reference /v1/completions prefill logprobs (REFERENCE_PREFILL)", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    const makePrefillHandler =
+      (honest: boolean) =>
+      (req: http.IncomingMessage, res: http.ServerResponse, rawBody: string) => {
+        if (!req.url?.endsWith("/v1/completions")) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const body = JSON.parse(rawBody) as { prompt?: string };
+        const fullPrompt = body.prompt ?? "";
+        const prefixLen = fullPrompt.indexOf("\n") + 1;
+        const tokOffsets = [0, prefixLen, prefixLen + 1, prefixLen + 2];
+        const lp = honest ? -0.06 : -0.78;
+        const payload = {
+          id: "cmpl-ref",
+          object: "text_completion",
+          choices: [
+            {
+              text: fullPrompt,
+              logprobs: {
+                tokens: ["prompt", "ans", "_1", "_2"],
+                token_logprobs: [null, lp, lp, lp],
+                top_logprobs: [
+                  null,
+                  honest
+                    ? { ans: lp, alt: -2.0 }
+                    : { fp16_tok: -0.04, ans: lp },
+                  honest
+                    ? { _1: lp, alt: -2.1 }
+                    : { fp16_1: -0.05, _1: lp },
+                  honest
+                    ? { _2: lp, alt: -2.2 }
+                    : { fp16_2: -0.06, _2: lp },
+                ],
+                text_offset: tokOffsets,
+              },
+            },
+          ],
+        };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+
+    // Plain-text target omitting all logprobs
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+          includeLogprobs: false,
+          model: "Qwen/Qwen2.5-1.5B-Instruct",
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (targetUrl) => {
+        await withHttpServer(makePrefillHandler(true), async (honestRefUrl) => {
+          const res = await verifier.runAudit({
+            modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+            sellerEndpoint: targetUrl,
+            referenceEndpoint: honestRefUrl,
+          });
+          expect(res.logprobsSupported).toBe(false);
+          expect(res.diagnostics.verificationMode).toBe("REFERENCE_PREFILL");
+          expect(res.scorecard.overallTop1Rate).toBe(1);
+          expect(res.scorecard.verdict).toBe("CONSISTENT");
+          expect(res.verdict).toBe("SAME");
+        });
+
+        await withHttpServer(makePrefillHandler(false), async (driftedRefUrl) => {
+          const res = await verifier.runAudit({
+            modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+            sellerEndpoint: targetUrl,
+            referenceEndpoint: driftedRefUrl,
+          });
+          expect(res.diagnostics.verificationMode).toBe("REFERENCE_PREFILL");
+          expect(res.scorecard.overallTop1Rate).toBe(0);
+          expect(res.scorecard.verdict).toBe("QUANT_DRIFT");
+          expect(res.verdict).toBe("DIFF");
+        });
+      },
+    );
   });
 });
