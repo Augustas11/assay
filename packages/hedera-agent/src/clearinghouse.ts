@@ -352,7 +352,7 @@ export class AssayClearinghouse {
     const existingEntries = isSameRound ? this.arenaRound.entries : [];
     const nextStatus: ArenaRoundState["status"] = summary.settled
       ? "SETTLED"
-      : existingEntries.length > 0 || this.arenaRound.status === "REVEALED"
+      : !this.liveArenaMode && (existingEntries.length > 0 || this.arenaRound.status === "REVEALED")
         ? "REVEALED"
         : "SEALED";
 
@@ -369,13 +369,10 @@ export class AssayClearinghouse {
       liveMode: true,
       revealedTargetEns: summary.settled
         ? summary.revealedTargetEns || preimage?.targetEns || null
-        : nextStatus === "REVEALED"
-          ? preimage?.targetEns ?? this.arenaRound.revealedTargetEns
-          : null,
-      revealedEndpoint:
-        summary.settled || nextStatus === "REVEALED"
-          ? preimage?.endpointUrl ?? (isSameRound ? this.arenaRound.revealedEndpoint : null)
-          : null,
+        : null,
+      revealedEndpoint: summary.settled
+        ? preimage?.endpointUrl ?? (isSameRound ? this.arenaRound.revealedEndpoint : null)
+        : null,
       groundTruthVerdict: summary.settled
         ? verdictMap[summary.consensusVerdict] ?? null
         : isSameRound
@@ -403,29 +400,29 @@ export class AssayClearinghouse {
     }
 
     const preimage = this.sealedRounds[this.arenaRound.roundId];
-    if (this.liveArenaMode && !preimage) {
-      throw new Error("No sealed round preimage registered for active round");
-    }
-
-    const revealedTargetEns = preimage?.targetEns ?? TARGET_PROVIDER_ENS;
-    const revealedEndpoint = preimage?.endpointUrl ?? TARGET_ENDPOINT_URL;
 
     const hcsMessage = await this.ledger.recordArenaEvent(
       "ARENA_BOND",
-      `${cleanAuditor} staked ${this.arenaRound.bondEth} ETH (${cleanTool}) -> revealed ${revealedTargetEns}`,
+      `${cleanAuditor} staked ${this.arenaRound.bondEth} ETH (${cleanTool}) for Round #${this.arenaRound.roundId}`,
       {
         roundId: this.arenaRound.roundId,
         auditorEns: cleanAuditor,
         toolTag: cleanTool,
         bondEth: this.arenaRound.bondEth,
-        revealedTargetEns,
         ...(cleanTxHash ? { txHash: cleanTxHash } : {}),
       },
     );
 
-    this.arenaRound.status = "REVEALED";
-    this.arenaRound.revealedTargetEns = revealedTargetEns;
-    this.arenaRound.revealedEndpoint = revealedEndpoint;
+    if (!this.liveArenaMode) {
+      this.arenaRound.status = "REVEALED";
+      this.arenaRound.revealedTargetEns = preimage?.targetEns ?? TARGET_PROVIDER_ENS;
+      this.arenaRound.revealedEndpoint = preimage?.endpointUrl ?? TARGET_ENDPOINT_URL;
+    } else {
+      // Never leak hidden target in shared live state before settlement.
+      this.arenaRound.status = "SEALED";
+      this.arenaRound.revealedTargetEns = null;
+      this.arenaRound.revealedEndpoint = null;
+    }
 
     const existingEntry = this.arenaRound.entries.find(
       (e) => e.auditorEns === cleanAuditor,
@@ -498,10 +495,13 @@ export class AssayClearinghouse {
       throw new Error("Round already settled");
     }
 
-    if (
-      this.arenaRound.status === "SEALED" ||
-      !this.arenaRound.entries.some((e) => e.auditorEns === cleanAuditor)
-    ) {
+    const alreadyBonded = this.arenaRound.entries.some(
+      (e) => e.auditorEns.toLowerCase() === cleanAuditor.toLowerCase(),
+    );
+    if (!alreadyBonded) {
+      if (this.liveArenaMode) {
+        throw new Error(`Auditor ${cleanAuditor} must bond on-chain before submitting a verdict`);
+      }
       await this.postArenaBond(cleanAuditor, cleanTool, params.txHash);
     }
 

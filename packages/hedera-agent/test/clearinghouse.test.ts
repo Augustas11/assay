@@ -132,11 +132,22 @@ describe("AssayClearinghouse Bonded Arena", () => {
     expect(afterOpen.arenaRound.status).toBe("SEALED");
     expect(afterOpen.arenaRound.revealedEndpoint).toBeNull();
 
-    // Two real auditors post bonds and submit opposing verdicts
-    await ch.postArenaBond("hunter-a.eth", "assay-prefill-cli", `0x${"aa".repeat(32)}`);
-    expect(ch.getState().arenaRound.revealedEndpoint).toBe(
-      "https://target.example.com/v1/chat/completions",
-    );
+    // Unbonded caller cannot submit a verdict in liveArena mode
+    await expect(
+      ch.submitArenaVerdict({
+        auditorEns: "unbonded-attacker.eth",
+        verifierTool: "byo-custom-agent",
+        verdict: "CONSISTENT",
+      }),
+    ).rejects.toThrow(/must bond on-chain/);
+
+    // Two real auditors post bonds and submit opposing verdicts; target stays hidden in shared state & HCS
+    const bondA = await ch.postArenaBond("hunter-a.eth", "assay-prefill-cli", `0x${"aa".repeat(32)}`);
+    expect(bondA.hcsMessage.summary).not.toContain("real-target.providers.assay.eth");
+    expect(ch.getState().arenaRound.revealedEndpoint).toBeNull();
+    expect(ch.getState().arenaRound.revealedTargetEns).toBeNull();
+
+    await ch.postArenaBond("bot-b.eth", "byo-trivia-only", `0x${"bb".repeat(32)}`);
 
     await ch.submitArenaVerdict({
       auditorEns: "hunter-a.eth",
@@ -151,7 +162,8 @@ describe("AssayClearinghouse Bonded Arena", () => {
       deferSettlement: true,
     });
 
-    expect(ch.getState().arenaRound.status).toBe("REVEALED");
+    expect(ch.getState().arenaRound.status).toBe("SEALED");
+    expect(ch.getState().arenaRound.revealedEndpoint).toBeNull();
 
     const settled = await ch.settleLiveArenaRound({
       roundId: 1,
