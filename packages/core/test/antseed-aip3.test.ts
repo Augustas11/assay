@@ -154,18 +154,21 @@ async function withHttpServer(
   fn: (baseUrl: string) => Promise<void>,
 ) {
   const server = http.createServer((req, res) => {
+    res.setHeader("Connection", "close");
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
       handler(req, res, Buffer.concat(chunks).toString("utf8"));
     });
   });
+  server.keepAliveTimeout = 0;
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   try {
     await fn(`http://127.0.0.1:${port}`);
   } finally {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
@@ -971,6 +974,21 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             });
             expect(lowSelfRun.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
 
+            // Partial pass2Response in referenceCache rejects instead of partially skipping calibration
+            const partialPass2Cache = {
+              ...firstRun.referenceCache!,
+              probes: firstRun.referenceCache!.probes.map((p, idx) =>
+                idx === 0 ? { ...p, pass2Response: undefined } : p,
+              ),
+            };
+            await expect(
+              verifier.runAudit({
+                modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+                sellerEndpoint: targetUrl,
+                referenceCache: partialPass2Cache,
+              }),
+            ).rejects.toThrow(/partial pass2Response/);
+
             await expect(
               verifier.runAudit({
                 modelId: "other/wrong-model",
@@ -1211,12 +1229,15 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
     // Index 5 (orig i=4? wait: orig i=2 skipped, so w5 -> pos 4, w6 -> pos 5, w8 -> pos 7, w10 -> pos 9, w11 -> pos 10)
     // Top1 match count: 64 total - w6 (empty top & -0.40 <= -0.25) - w10 (tie where 'alt' precedes 'w10') = 62 matches
     const top1Count = tokens!.filter((t) => t.top1Match).length;
-    expect(top1Count).toBe(62);
+    expect(top1Count).toBe(61);
     expect(tokens![4]).toMatchObject({ token: "w5", top1Match: true, margin: 0 });
     expect(tokens![5]).toMatchObject({ token: "w6", top1Match: false, margin: 0 });
     expect(tokens![7]).toMatchObject({ token: "w8", top1Match: true, margin: 0 });
     expect(tokens![9]).toMatchObject({ token: "w10", top1Token: "alt", top1Match: false, margin: 0 });
     expect(tokens![10]).toMatchObject({ token: "w11", top1Token: "w11", top1Match: true, margin: 0 });
+    expect(tokens![11]).toMatchObject({ token: "5", top1Token: "5", top1Match: true, margin: 0 });
+    expect(tokens![12]).toMatchObject({ token: "a", top1Token: "5", top1Match: false, margin: 0 });
+    expect(tokens![13]).toMatchObject({ token: "w14", chosenLogprob: -0.1235, top1Logprob: -0.1235, top1Match: true, margin: 0.8 });
     expect(tokens![18]).toMatchObject({ token: "w20", top1Token: "w20", top1Match: true, margin: 0 });
   });
 });

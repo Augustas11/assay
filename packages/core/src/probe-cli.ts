@@ -47,6 +47,7 @@ interface ProbeCliArgs {
   saveReferencePath?: string;
   referenceCachePath?: string;
   probesFile?: string;
+  allowPublicProbes: boolean;
   sampleProbes?: number;
   probeSeed?: number;
   outPath?: string;
@@ -191,6 +192,7 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
         ? envRefMode
         : "auto",
     calibrateReference: true,
+    allowPublicProbes: false,
     signingKey: process.env.ASSAY_SIGNING_KEY_PEM,
     eip712Key: process.env.ASSAY_EIP712_PRIVATE_KEY as `0x${string}` | undefined,
     eip712ChainId: process.env.ASSAY_EIP712_CHAIN_ID
@@ -228,6 +230,9 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
         break;
       case "--no-calibrate":
         args.calibrateReference = false;
+        break;
+      case "--allow-public-probes":
+        args.allowPublicProbes = true;
         break;
       case "--fail-on-diff":
       case "--strict-exit":
@@ -543,7 +548,8 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --no-calibrate                Skip second reference pass in differential mode (use static 80%/45% cutoffs)",
       "  --save-reference <path>       Save differential reference responses & calibration to JSON cache file",
       "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
-      "  --probes-file <path>          Custom/private JSON probe pool overriding the public default bank",
+      "  --probes-file <path>          Custom/private JSON probe pool (required with --eip712-key unless --allow-public-probes)",
+      "  --allow-public-probes         Dev/test only: allow EIP-712 attestation using the public 9-probe bank",
       "  --sample-probes <n>           Sample n probes from the active probe pool (rotates probe subset)",
       "  --probe-seed <int>            Optional PRNG seed for reproducible probe shuffling/sampling",
       "  --signing-key <path-or-pem>   Persistent Ed25519 PKCS#8 private key for repeatable auditor identity",
@@ -1122,6 +1128,17 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
   if (args.eip712Key && (!args.eip712ChainId || !args.eip712Contract)) {
     const msg =
       "Signing with --eip712-key requires explicit --eip712-chain-id and --eip712-contract (no implicit testnet/placeholder defaults)";
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exit(1);
+  }
+
+  if (args.eip712Key && !args.probesFile && !args.allowPublicProbes) {
+    const msg =
+      "Signing an attested EIP-712 scorecard with --eip712-key requires a private --probes-file <path> (or explicit --allow-public-probes for dev tests)";
     if (args.json) {
       console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
     } else {

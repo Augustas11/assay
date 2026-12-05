@@ -33,6 +33,8 @@ export function scoreEvidenceBundle(
     referenceHashSha256?: string;
     referenceAgreementRate?: number;
     referenceSelfAgreement?: number;
+    auditSeed?: number;
+    probeIds?: string[];
   } = {},
 ): AssayScorecard {
   const byClass: Partial<Record<SamplingClass, ClassMetrics>> = {};
@@ -149,6 +151,8 @@ export function scoreEvidenceBundle(
     ...(typeof options.referenceSelfAgreement === "number"
       ? { referenceSelfAgreement: options.referenceSelfAgreement }
       : {}),
+    ...(typeof options.auditSeed === "number" ? { auditSeed: options.auditSeed } : {}),
+    ...(Array.isArray(options.probeIds) ? { probeIds: options.probeIds } : {}),
   };
 }
 

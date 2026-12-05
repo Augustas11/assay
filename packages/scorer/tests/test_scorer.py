@@ -197,7 +197,7 @@ def test_prefill_ts_python_parity_fixture():
 
     assert len(traces) == 64
     assert [t["position"] for t in traces] == list(range(64))
-    assert sum(1 for t in traces if t["top1Match"]) == 62
+    assert sum(1 for t in traces if t["top1Match"]) == 61
     assert traces[4]["token"] == "w5" and traces[4]["top1Match"] is True and traces[4]["margin"] == 0.0
     assert traces[5]["token"] == "w6" and traces[5]["top1Match"] is False and traces[5]["margin"] == 0.0
     assert traces[7]["token"] == "w8" and traces[7]["top1Match"] is True and traces[7]["margin"] == 0.0
@@ -214,8 +214,30 @@ def test_prefill_ts_python_parity_fixture():
         and traces[10]["margin"] == 0.0
     )
     assert (
+        traces[11]["token"] == "5"
+        and traces[11]["top1Token"] == "5"
+        and traces[11]["top1Match"] is True
+        and traces[11]["margin"] == 0.0
+    )
+    assert (
+        traces[12]["token"] == "a"
+        and traces[12]["top1Token"] == "5"
+        and traces[12]["top1Match"] is False
+        and traces[12]["margin"] == 0.0
+    )
+    assert (
+        traces[13]["token"] == "w14"
+        and traces[13]["chosenLogprob"] == -0.1235
+        and traces[13]["top1Logprob"] == -0.1235
+        and traces[13]["top1Match"] is True
+        and traces[13]["margin"] == 0.8
+    )
+    assert (
         traces[18]["token"] == "w20"
         and traces[18]["top1Token"] == "w20"
         and traces[18]["top1Match"] is True
         and traces[18]["margin"] == 0.0
     )
+
+    # Malformed / missing offsets return empty safely instead of crashing
+    assert parse_completion_echo_logprobs({"tokens": ["a"], "token_logprobs": [-0.1]}, 0) == []

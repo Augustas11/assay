@@ -145,6 +145,10 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   ) {
     return true;
   }
+  // 2001::/32 Teredo tunneling
+  if (hextets[0] === 0x2001 && hextets[1] === 0x0000) {
+    return true;
+  }
   // 2001:db8::/32 documentation
   if (hextets[0] === 0x2001 && hextets[1] === 0x0db8) {
     return true;

@@ -74,6 +74,8 @@ export interface AssayScorecard {
   referenceHashSha256?: string;
   referenceAgreementRate?: number;
   referenceSelfAgreement?: number;
+  auditSeed?: number;
+  probeIds?: string[];
 }
 
 export interface AssayEip712Attestation {

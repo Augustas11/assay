@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from decimal import Decimal, ROUND_HALF_UP
 import math
 from statistics import median
 from typing import Any, Literal
@@ -11,9 +10,12 @@ BackendKind = Literal["replay", "pytorch", "openai_vllm"]
 MAX_PREFILL_TOKENS_PER_PROBE = 64
 
 
-def _round4_half_up(val: float) -> float:
-    rounded = float(Decimal(str(float(val))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
-    return 0.0 if rounded == 0.0 else rounded
+def _round4_parity(val: float) -> float:
+    if val == 0.0:
+        return 0.0
+    scaled = math.floor(abs(val) * 10000.0 + 0.5) / 10000.0
+    signed = -scaled if val < 0.0 else scaled
+    return 0.0 if signed == 0.0 else signed
 
 
 def parse_completion_echo_logprobs(
@@ -35,13 +37,19 @@ def parse_completion_echo_logprobs(
         top_logprobs = []
     offsets = lp_block.get("text_offset")
     if not isinstance(offsets, list) or len(offsets) < len(tokens):
-        raise ValueError("vLLM completions response missing logprobs.text_offset")
+        return []
 
     traces: list[dict[str, Any]] = []
     for idx in range(len(tokens)):
         if len(traces) >= max_tokens:
             break
-        if offsets[idx] < prompt_prefix_length:
+        off_raw = offsets[idx]
+        if (
+            isinstance(off_raw, bool)
+            or not isinstance(off_raw, (int, float))
+            or not math.isfinite(float(off_raw))
+            or float(off_raw) < prompt_prefix_length
+        ):
             continue
         chosen_raw = token_logprobs[idx] if idx < len(token_logprobs) else None
         if (
@@ -53,21 +61,20 @@ def parse_completion_echo_logprobs(
             continue
         chosen_lp = float(chosen_raw)
         tok_raw = tokens[idx]
-        tok_str = str(tok_raw) if tok_raw is not None else ""
+        tok_str = tok_raw if isinstance(tok_raw, str) else ("" if tok_raw is None else str(tok_raw))
 
         top_raw = top_logprobs[idx] if idx < len(top_logprobs) else None
         sorted_top: list[tuple[str, float]] = []
         if isinstance(top_raw, dict):
             sorted_top = sorted(
                 (
-                    (str(k), float(v))
+                    (k if isinstance(k, str) else str(k), float(v))
                     for k, v in top_raw.items()
                     if not isinstance(v, bool)
                     and isinstance(v, (int, float))
                     and math.isfinite(float(v))
                 ),
-                key=lambda kv: kv[1],
-                reverse=True,
+                key=lambda kv: (-kv[1], kv[0]),
             )
 
         if sorted_top:
@@ -89,11 +96,11 @@ def parse_completion_echo_logprobs(
             {
                 "position": len(traces),
                 "token": tok_str,
-                "chosenLogprob": _round4_half_up(chosen_lp),
+                "chosenLogprob": _round4_parity(chosen_lp),
                 "top1Token": top1_tok,
-                "top1Logprob": _round4_half_up(top1_lp),
+                "top1Logprob": _round4_parity(top1_lp),
                 "top1Match": bool(top1_match),
-                "margin": _round4_half_up(margin),
+                "margin": _round4_parity(margin),
             }
         )
     return traces

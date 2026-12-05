@@ -63,6 +63,7 @@ async function withTestServers(
 ) {
   let refCalls = 0;
   const server = http.createServer((req, res) => {
+    res.setHeader("Connection", "close");
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
@@ -130,6 +131,7 @@ async function withTestServers(
     });
   });
 
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
   const { port } = server.address() as AddressInfo;
   try {
@@ -141,6 +143,7 @@ async function withTestServers(
       },
     });
   } finally {
+    server.closeAllConnections?.();
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   }
 }
@@ -208,8 +211,24 @@ describe("Assay standalone CLI", () => {
         expect(missingDomain.code).toBe(1);
         expect(JSON.parse(missingDomain.stdout).code).toBe("INVALID_ARGS");
 
-        // Honest run (--fail-on-diff -> exit 0)
+        // Signing with --eip712-key requires --probes-file unless --allow-public-probes is set (P1-B)
         const eip712Contract = "0x1111111111111111111111111111111111111111";
+        const blockedPublicEip712 = await runCli([
+          `--url=${baseUrl}/honest/v1`,
+          "--model=Qwen/Qwen2.5-1.5B-Instruct",
+          `--reference-url=${baseUrl}/ref/v1`,
+          "--eip712-key",
+          DEMO_AUDITOR_EVM_KEY,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
+          "--json",
+        ]);
+        expect(blockedPublicEip712.code).toBe(1);
+        expect(JSON.parse(blockedPublicEip712.stdout).code).toBe("INVALID_ARGS");
+
+        // Honest run (--fail-on-diff -> exit 0, using explicit --allow-public-probes for local test)
         const honest = await runCli([
           `--url=${baseUrl}/honest/v1`,
           "--model=Qwen/Qwen2.5-1.5B-Instruct",
@@ -222,6 +241,7 @@ describe("Assay standalone CLI", () => {
           "8453",
           "--eip712-contract",
           eip712Contract,
+          "--allow-public-probes",
           "--out",
           outPath,
           "--fail-on-diff",
@@ -549,22 +569,28 @@ describe("Assay standalone CLI", () => {
     }
   }, 60_000);
 
-  it("supports custom rotating probe pools via --probes-file, --sample-probes, and --probe-seed", async () => {
+  it("supports custom rotating probe pools via --probes-file, --sample-probes, --probe-seed, and enforces min 8 probes", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-probes-"));
     try {
       const probesPath = join(workDir, "custom-probes.json");
       writeFileSync(
         probesPath,
         JSON.stringify([
-          { id: "p-gcd", prompt: "Compute gcd(84, 30).", expectedSubstrings: ["6"] },
-          { id: "p-shift", prompt: "Compute 13 << 2.", expectedSubstrings: ["52"] },
-          { id: "p-raft", prompt: "Explain Raft leader election quorum.", expectedSubstrings: ["quorum"] },
+          { id: "p-1", prompt: "Compute gcd(84, 30).", expectedSubstrings: ["6"] },
+          { id: "p-2", prompt: "What is the time complexity of binary search?", expectedSubstrings: ["log"] },
+          { id: "p-3", prompt: "Compute 13 << 2.", expectedSubstrings: ["52"] },
+          { id: "p-4", prompt: "Explain TCP three-way handshake.", expectedSubstrings: ["SYN"] },
+          { id: "p-5", prompt: "Explain MVCC isolation.", expectedSubstrings: ["snapshot"] },
+          { id: "p-6", prompt: "Explain ephemeral Diffie-Hellman secrecy.", expectedSubstrings: ["compromise"] },
+          { id: "p-7", prompt: "Explain Raft leader quorum.", expectedSubstrings: ["quorum"] },
+          { id: "p-8", prompt: "Explain Static Single Assignment phi nodes.", expectedSubstrings: ["phi"] },
         ]),
         "utf8",
       );
 
       await withTestServers(async ({ baseUrl }) => {
-        const res = await runCli([
+        // Sampling < 8 probes refuses to award CONSISTENT
+        const tooFew = await runCli([
           "--url",
           `${baseUrl}/honest/v1`,
           "--model",
@@ -579,13 +605,43 @@ describe("Assay standalone CLI", () => {
           "42",
           "--json",
         ]);
-        expect(res.code).toBe(0);
-        const parsed = JSON.parse(res.stdout) as {
+        expect(tooFew.code).toBe(0);
+        const tooFewParsed = JSON.parse(tooFew.stdout) as {
           verdict: string;
+          scorecard: { verdict: string; auditSeed?: number; probeIds?: string[] };
           diagnostics: { probeSummaries: Array<{ sampleId: string }> };
         };
-        expect(parsed.verdict).toBe("SAME");
-        expect(parsed.diagnostics.probeSummaries).toHaveLength(2);
+        expect(tooFewParsed.verdict).toBe("UNDETERMINED");
+        expect(tooFewParsed.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
+        expect(tooFewParsed.diagnostics.probeSummaries).toHaveLength(2);
+        expect(typeof tooFewParsed.scorecard.auditSeed).toBe("number");
+        expect(tooFewParsed.scorecard.probeIds).toHaveLength(2);
+
+        // Full 8+ custom probe pool produces SAME and stamps randomized auditSeed + probeIds
+        const fullRun = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--probes-file",
+          probesPath,
+          "--sample-probes",
+          "8",
+          "--probe-seed",
+          "77",
+          "--json",
+        ]);
+        expect(fullRun.code).toBe(0);
+        const fullParsed = JSON.parse(fullRun.stdout) as {
+          verdict: string;
+          scorecard: { verdict: string; auditSeed?: number; probeIds?: string[] };
+        };
+        expect(fullParsed.verdict).toBe("SAME");
+        expect(fullParsed.scorecard.verdict).toBe("CONSISTENT");
+        expect(fullParsed.scorecard.probeIds).toHaveLength(8);
+        expect(typeof fullParsed.scorecard.auditSeed).toBe("number");
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });
