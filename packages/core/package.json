@@ -15,7 +15,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/probe-cli.js",
+    "build": "tsc -p tsconfig.json && chmod +x dist/probe-cli.js && mkdir -p node_modules/.bin ../../node_modules/.bin && ln -sf ../../dist/probe-cli.js node_modules/.bin/assay && ln -sf ../../packages/core/dist/probe-cli.js ../../node_modules/.bin/assay",
     "test": "vitest run",
     "replay": "node dist/replay.js --mode replay"
   },

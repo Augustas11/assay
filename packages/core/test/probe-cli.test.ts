@@ -158,10 +158,10 @@ describe("Assay standalone CLI", () => {
       "--model",
       "m",
       "--concurrency",
-      "0",
+      "-1",
     ]);
     expect(badConc.code).toBe(1);
-    expect(badConc.stderr).toContain("--concurrency");
+    expect(badConc.stderr).toContain("Invalid --concurrency '-1'");
     expect(badConc.stdout).toBe("");
   });
 
@@ -208,9 +208,10 @@ describe("Assay standalone CLI", () => {
         expect(verifyOkJson.verified).toBe(true);
         expect(verifyOkJson.eip712Valid).toBe(true);
 
-        // Tamper saved file -> verify fails with exit 2
+        // Tamper scorecard contents -> verify fails with exit 2
         const tampered = JSON.parse(readFileSync(outPath, "utf8")) as {
-          scorecard: { overallTop1Rate: number };
+          scorecard: { overallTop1Rate: number; providerEns: string };
+          scorecardSha256: string;
         };
         tampered.scorecard.overallTop1Rate = 0.12;
         const tamperedPath = join(workDir, "tampered.json");
@@ -219,6 +220,60 @@ describe("Assay standalone CLI", () => {
         expect(verifyBad.code).toBe(2);
         const verifyBadJson = JSON.parse(verifyBad.stdout) as { verified: boolean };
         expect(verifyBadJson.verified).toBe(false);
+
+        // Tamper top-level scorecardSha256 alone -> verify MUST fail with exit 2
+        const tamperedSha = JSON.parse(readFileSync(outPath, "utf8")) as {
+          scorecardSha256: string;
+        };
+        tamperedSha.scorecardSha256 = `0x${"00".repeat(32)}`;
+        const tamperedShaPath = join(workDir, "tampered-sha.json");
+        writeFileSync(tamperedShaPath, JSON.stringify(tamperedSha), "utf8");
+        const verifyBadSha = await runCli(["verify", tamperedShaPath, "--json"]);
+        expect(verifyBadSha.code).toBe(2);
+
+        // Cross-binding forgery: mutate providerEns + re-sign Ed25519 only with throwaway key while keeping original EIP-712 blob
+        const forged = JSON.parse(readFileSync(outPath, "utf8")) as {
+          scorecard: Record<string, unknown>;
+          scorecardSha256: string;
+          ed25519Signature: string;
+          ed25519PublicKeyPem: string;
+        };
+        const attackerKeys = generateEd25519Keypair();
+        forged.scorecard.providerEns = "evil-forged.providers.assay.eth";
+        const cryptoMod = await import("../src/crypto.js");
+        const reSigned = cryptoMod.signScorecardEd25519(
+          forged.scorecard as unknown as import("../src/types.js").AssayScorecard,
+          attackerKeys.privateKeyPem,
+        );
+        forged.scorecardSha256 = reSigned.scorecardSha256;
+        forged.ed25519Signature = reSigned.signatureHex;
+        forged.ed25519PublicKeyPem = attackerKeys.publicKeyPem;
+        const forgedPath = join(workDir, "forged-crossbind.json");
+        writeFileSync(forgedPath, JSON.stringify(forged), "utf8");
+        const verifyForged = await runCli([
+          "verify",
+          forgedPath,
+          "--expected-ens",
+          "evil-forged.providers.assay.eth",
+          "--json",
+        ]);
+        expect(verifyForged.code).toBe(2);
+        const verifyForgedJson = JSON.parse(verifyForged.stdout) as {
+          verified: boolean;
+          eip712Valid: boolean;
+        };
+        expect(verifyForgedJson.verified).toBe(false);
+        expect(verifyForgedJson.eip712Valid).toBe(false);
+
+        // Wrong expected signer fails even on valid scorecard
+        const wrongSigner = await runCli([
+          "verify",
+          outPath,
+          "--expected-signer",
+          "0x000000000000000000000000000000000000dead",
+          "--json",
+        ]);
+        expect(wrongSigner.code).toBe(2);
 
         // Swapped seller (--fail-on-diff -> exit 2)
         const swap = await runCli([
@@ -298,6 +353,41 @@ describe("Assay standalone CLI", () => {
         };
         expect(batchJson.ok).toBe(true);
         expect(batchJson.results.map((r) => r.verdict)).toEqual(["SAME", "SAME", "DIFF"]);
+
+        // Mixed batch where 1 seller fails HTTP 500 preserves healthy seller results
+        const mixedTargetsPath = join(workDir, "targets-mixed.txt");
+        writeFileSync(
+          mixedTargetsPath,
+          [`${baseUrl}/honest/v1`, `${baseUrl}/swap/v1`, "http://127.0.0.1:1/unreachable/v1"].join(
+            "\n",
+          ),
+          "utf8",
+        );
+        const mixed = await runCli([
+          "--targets",
+          mixedTargetsPath,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-cache",
+          refCachePath,
+          "--timeout-ms",
+          "500",
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(mixed.code).toBe(1);
+        const mixedJson = JSON.parse(mixed.stdout) as {
+          ok: boolean;
+          succeeded: number;
+          failed: number;
+          results: Array<{ ok: boolean; verdict?: string; error?: string }>;
+        };
+        expect(mixedJson.ok).toBe(false);
+        expect(mixedJson.succeeded).toBe(2);
+        expect(mixedJson.failed).toBe(1);
+        expect(mixedJson.results[0].ok).toBe(true);
+        expect(mixedJson.results[1].ok).toBe(true);
+        expect(mixedJson.results[2].ok).toBe(false);
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });

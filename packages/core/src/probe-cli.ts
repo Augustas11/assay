@@ -6,7 +6,12 @@ import {
   type Aip3AuditResult,
   type ReferenceDifferentialCache,
 } from "./antseed-aip3.js";
-import { verifyScorecardEip712 } from "./crypto.js";
+import {
+  buildEip712Attestation,
+  canonicalizeJson,
+  sha256Hex,
+  verifyScorecardEip712,
+} from "./crypto.js";
 import { verifyStapledScorecard } from "./stats.js";
 import type { AssayEip712Attestation, AssayScorecard } from "./types.js";
 
@@ -56,6 +61,7 @@ interface VerifyCliArgs {
   filePath?: string;
   expectedEns?: string;
   expectedModel?: string;
+  expectedSigner?: string;
   pubkeyPath?: string;
   maxAgeSec: number;
   allowDiff: boolean;
@@ -110,6 +116,7 @@ function tokenizeArgv(argv: string[]): Array<{ flag: string; inlineVal?: string;
   const out: Array<{ flag: string; inlineVal?: string; isPositional: boolean }> = [];
   for (const token of argv) {
     if (token === "--") continue;
+    const isNegativeNum = /^-\d+(?:\.\d+)?$/.test(token);
     if (token.startsWith("--")) {
       const eqIdx = token.indexOf("=");
       if (eqIdx !== -1) {
@@ -121,7 +128,7 @@ function tokenizeArgv(argv: string[]): Array<{ flag: string; inlineVal?: string;
       } else {
         out.push({ flag: token, isPositional: false });
       }
-    } else if (token.startsWith("-") && token.length > 1) {
+    } else if (token.startsWith("-") && token.length > 1 && !isNegativeNum) {
       out.push({ flag: token, isPositional: false });
     } else {
       out.push({ flag: token, isPositional: true });
@@ -406,8 +413,15 @@ function parseVerifyArgs(argv: string[]): VerifyCliArgs {
         i = res.nextIndex;
         break;
       }
-      case "--pubkey": {
-        const res = consumeValue(tokens, i, "--pubkey");
+      case "--expected-signer": {
+        const res = consumeValue(tokens, i, "--expected-signer");
+        args.expectedSigner = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--pubkey":
+      case "--expected-pubkey": {
+        const res = consumeValue(tokens, i, flag);
         args.pubkeyPath = res.value;
         i = res.nextIndex;
         break;
@@ -477,7 +491,8 @@ function printVerifyUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --file <path>                 Scorecard JSON file path (if not passed positionally)",
       "  --expected-ens <ens>          Assert provider ENS binding (defaults to scorecard.providerEns)",
       "  --expected-model <id>         Assert claimed model ID binding (defaults to scorecard.claimedModelId)",
-      "  --pubkey <path>               Expected Ed25519 SPKI public key PEM file",
+      "  --expected-signer <0x-addr>   Require EIP-712 signature recovered from this EVM address",
+      "  --pubkey, --expected-pubkey   Expected Ed25519 SPKI public key PEM file or inline PEM",
       "  --max-age-sec <n>             Max scorecard age in seconds (default: 604800 / 7d)",
       "  --allow-diff                  Exit 0 if signature+binding+fresh pass even when verdict != CONSISTENT",
       "  --json                        Emit JSON verification report",
@@ -675,9 +690,13 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
 
   const scorecard = parsed.scorecard as AssayScorecard | undefined;
   const sig = parsed.ed25519Signature;
-  const pubkey = args.pubkeyPath
-    ? readFileSync(args.pubkeyPath, "utf8")
-    : parsed.ed25519PublicKeyPem;
+  const pinnedPubkey = args.pubkeyPath
+    ? args.pubkeyPath.includes("BEGIN PUBLIC KEY")
+      ? args.pubkeyPath
+      : readFileSync(args.pubkeyPath, "utf8")
+    : undefined;
+  const embeddedPubkey = parsed.ed25519PublicKeyPem;
+  const pubkey = pinnedPubkey ?? embeddedPubkey;
 
   if (!scorecard || !sig || !pubkey) {
     const msg = "File does not contain scorecard, ed25519Signature, and ed25519PublicKeyPem";
@@ -688,6 +707,11 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     }
     process.exit(1);
   }
+
+  const recomputedSha256 = sha256Hex(canonicalizeJson(scorecard));
+  const shaMatch =
+    !parsed.scorecardSha256 ||
+    parsed.scorecardSha256.toLowerCase() === recomputedSha256.toLowerCase();
 
   const expectedEns = args.expectedEns ?? scorecard.providerEns;
   const expectedModel = args.expectedModel ?? scorecard.claimedModelId;
@@ -700,40 +724,82 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     Math.floor(Date.now() / 1000),
     args.maxAgeSec,
   );
+  if (!shaMatch) {
+    claims.reasons.push(
+      `scorecardSha256 mismatch (claimed ${parsed.scorecardSha256}, expected ${recomputedSha256})`,
+    );
+  }
+  if (
+    pinnedPubkey &&
+    embeddedPubkey &&
+    pinnedPubkey.trim() !== embeddedPubkey.trim()
+  ) {
+    claims.reasons.push("Embedded Ed25519 public key does not match pinned --expected-pubkey");
+  }
 
   let eip712Valid: boolean | null = null;
-  if (parsed.eip712Attestation && parsed.eip712Signature && parsed.eip712Signer) {
+  if (args.expectedSigner && !parsed.eip712Signature) {
+    eip712Valid = false;
+    claims.reasons.push("Expected EIP-712 signer specified, but scorecard has no EIP-712 signature");
+  } else if (
+    parsed.eip712Attestation &&
+    parsed.eip712Signature &&
+    parsed.eip712Signer
+  ) {
     const rawAtt = parsed.eip712Attestation as AssayEip712Attestation & {
       hcsSeq: bigint | string | number;
       windowEnd: bigint | string | number;
     };
-    const reconstructed: AssayEip712Attestation = {
-      ...rawAtt,
-      hcsSeq: BigInt(rawAtt.hcsSeq),
-      windowEnd: BigInt(rawAtt.windowEnd),
-    };
-    eip712Valid = await verifyScorecardEip712(
-      reconstructed,
+    const expectedAttestation = buildEip712Attestation(scorecard, recomputedSha256);
+    const attFieldsMatch =
+      rawAtt.providerEnsNode?.toLowerCase() === expectedAttestation.providerEnsNode.toLowerCase() &&
+      rawAtt.modelIdHash?.toLowerCase() === expectedAttestation.modelIdHash.toLowerCase() &&
+      rawAtt.artifactSha256?.toLowerCase() === expectedAttestation.artifactSha256.toLowerCase() &&
+      Number(rawAtt.top1RateBps) === expectedAttestation.top1RateBps &&
+      Number(rawAtt.meanLogprobScaled) === expectedAttestation.meanLogprobScaled &&
+      Number(rawAtt.verdict) === expectedAttestation.verdict &&
+      rawAtt.hcsTopicId === expectedAttestation.hcsTopicId &&
+      BigInt(rawAtt.hcsSeq) === expectedAttestation.hcsSeq &&
+      rawAtt.scorecardSha256?.toLowerCase() === expectedAttestation.scorecardSha256.toLowerCase() &&
+      BigInt(rawAtt.windowEnd) === expectedAttestation.windowEnd;
+
+    const signerMatch =
+      !args.expectedSigner ||
+      parsed.eip712Signer.toLowerCase() === args.expectedSigner.toLowerCase();
+
+    const sigOk = await verifyScorecardEip712(
+      expectedAttestation,
       parsed.eip712Signature,
       parsed.eip712Signer,
     );
-    if (!eip712Valid) {
+
+    eip712Valid = attFieldsMatch && signerMatch && sigOk;
+    if (!attFieldsMatch) {
+      claims.reasons.push("EIP-712 attestation fields diverge from scorecard contents");
+    } else if (!signerMatch) {
+      claims.reasons.push(
+        `EIP-712 signer mismatch (found ${parsed.eip712Signer}, expected ${args.expectedSigner})`,
+      );
+    } else if (!sigOk) {
       claims.reasons.push("EIP-712 attestation signature invalid");
     }
   }
 
   const verified =
+    shaMatch &&
     claims["audit.signature"] &&
     claims["audit.binding"] &&
     claims["audit.fresh"] &&
     (args.allowDiff || claims["audit.consistent"]) &&
-    (eip712Valid === null || eip712Valid);
+    (eip712Valid === null || eip712Valid) &&
+    !(pinnedPubkey && embeddedPubkey && pinnedPubkey.trim() !== embeddedPubkey.trim());
 
   if (args.json) {
     console.log(
       serializeJson({
         ok: true,
         verified,
+        shaMatch,
         verdict: scorecard.verdict,
         providerEns: scorecard.providerEns,
         claimedModelId: scorecard.claimedModelId,
@@ -747,6 +813,7 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     console.log(`Provider ENS:  ${scorecard.providerEns}`);
     console.log(`Model ID:      ${scorecard.claimedModelId}`);
     console.log(`Verdict:       ${scorecard.verdict}`);
+    console.log(`SHA-256 Match: ${shaMatch}`);
     console.log(`Ed25519 Sig:   ${claims["audit.signature"]}`);
     console.log(`Binding:       ${claims["audit.binding"]}`);
     console.log(`Fresh:         ${claims["audit.fresh"]}`);
@@ -824,46 +891,63 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
 
   try {
     if (targets) {
-      const results: Array<{ target: BatchTargetEntry; audit: Aip3AuditResult }> = [];
+      type BatchEntryResult =
+        | ({ name?: string; url: string; ok: true } & Aip3AuditResult)
+        | { name?: string; url: string; ok: false; error: string };
+      const results: BatchEntryResult[] = [];
       let activeCache = loadedCache;
 
       for (const target of targets) {
-        const audit = await verifier.runAudit({
-          modelId: args.model,
-          sellerEndpoint: target.url,
-          providerEns: target.ens ?? args.ens,
-          apiKey: target.apiKey ?? args.apiKey,
-          referenceEndpoint: activeCache ? undefined : args.referenceUrl,
-          referenceModelId: args.referenceModel,
-          referenceApiKey: args.referenceApiKey,
-          referenceMode: args.referenceMode,
-          referenceCache: activeCache,
-          calibrateReference: args.calibrateReference,
-          concurrency: args.concurrency,
-          timeoutMs: args.timeoutMs,
-          signingPrivateKeyPem,
-          eip712PrivateKey: args.eip712Key,
-          hcsTopicId: args.hcsTopicId,
-          hcsSequence: args.hcsSequence,
-        });
-        if (!activeCache && audit.referenceCache) {
-          activeCache = audit.referenceCache;
-          if (args.saveReferencePath) {
-            writeJsonFile(args.saveReferencePath, activeCache);
+        try {
+          const audit = await verifier.runAudit({
+            modelId: args.model,
+            sellerEndpoint: target.url,
+            providerEns: target.ens ?? args.ens,
+            apiKey: target.apiKey ?? args.apiKey,
+            referenceEndpoint: activeCache ? undefined : args.referenceUrl,
+            referenceModelId: args.referenceModel,
+            referenceApiKey: args.referenceApiKey,
+            referenceMode: args.referenceMode,
+            referenceCache: activeCache,
+            calibrateReference: args.calibrateReference,
+            concurrency: args.concurrency,
+            timeoutMs: args.timeoutMs,
+            signingPrivateKeyPem,
+            eip712PrivateKey: args.eip712Key,
+            hcsTopicId: args.hcsTopicId,
+            hcsSequence: args.hcsSequence,
+          });
+          if (!activeCache && audit.referenceCache) {
+            activeCache = audit.referenceCache;
+            if (args.saveReferencePath) {
+              writeJsonFile(args.saveReferencePath, activeCache);
+            }
           }
+          results.push({
+            name: target.name,
+            url: target.url,
+            ok: true,
+            ...audit,
+          });
+        } catch (targetErr) {
+          results.push({
+            name: target.name,
+            url: target.url,
+            ok: false,
+            error: targetErr instanceof Error ? targetErr.message : String(targetErr),
+          });
         }
-        results.push({ target, audit });
       }
 
+      const succeededCount = results.filter((r) => r.ok).length;
+      const failedCount = results.length - succeededCount;
       const payload = {
-        ok: true,
+        ok: failedCount === 0,
         modelId: args.model,
         referenceUsed: args.referenceCachePath ?? args.referenceUrl ?? null,
-        results: results.map((r) => ({
-          name: r.target.name,
-          url: r.target.url,
-          ...r.audit,
-        })),
+        succeeded: succeededCount,
+        failed: failedCount,
+        results,
       };
       if (args.outPath) {
         writeJsonFile(args.outPath, payload);
@@ -871,24 +955,30 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       if (args.json) {
         console.log(serializeJson(payload));
       } else {
-        console.log(`=== ASSAY BATCH AUDIT (${results.length} TARGETS) ===`);
+        console.log(
+          `=== ASSAY BATCH AUDIT (${succeededCount}/${results.length} SUCCEEDED, ${failedCount} FAILED) ===`,
+        );
         for (const r of results) {
+          if (!r.ok) {
+            console.log(`- ${r.name ?? r.url}: ERROR | ${r.error}`);
+            continue;
+          }
           const agr =
-            typeof r.audit.diagnostics.referenceAgreementRate === "number"
-              ? `${(r.audit.diagnostics.referenceAgreementRate * 100).toFixed(1)}%`
+            typeof r.diagnostics.referenceAgreementRate === "number"
+              ? `${(r.diagnostics.referenceAgreementRate * 100).toFixed(1)}%`
               : "n/a";
           console.log(
-            `- ${r.target.name ?? r.target.url}: ${r.audit.verdict} / ${r.audit.scorecard.verdict} | modelId=${r.audit.diagnostics.modelIdStatus} | agree=${agr} | reason=${r.audit.diagnostics.reasoningParity ?? "n/a"}`,
+            `- ${r.name ?? r.url}: ${r.verdict} / ${r.scorecard.verdict} | modelId=${r.diagnostics.modelIdStatus} | agree=${agr} | reason=${r.diagnostics.reasoningParity ?? "n/a"}`,
           );
         }
       }
 
       if (args.failOnDiff) {
-        const hasDiff = results.some((r) => r.audit.verdict === "DIFF");
-        const hasUndet = results.some((r) => r.audit.verdict === "UNDETERMINED");
-        process.exit(hasDiff ? 2 : hasUndet ? 3 : 0);
+        const hasDiff = results.some((r) => r.ok && r.verdict === "DIFF");
+        const hasUndet = results.some((r) => r.ok && r.verdict === "UNDETERMINED");
+        process.exit(failedCount > 0 ? 1 : hasDiff ? 2 : hasUndet ? 3 : 0);
       }
-      return;
+      process.exit(succeededCount === 0 ? 1 : 0);
     }
 
     const result = await verifier.runAudit({
