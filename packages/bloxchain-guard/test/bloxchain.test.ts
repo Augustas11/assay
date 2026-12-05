@@ -16,6 +16,7 @@ import {
   evaluateWatchdogAction,
   getAssayBloxchainPolicy,
   isAuditorBondedOnChain,
+  readLatestArenaRoundId,
   readLiveArenaRoundFromChain,
   verifyArenaBondReceipt,
   verifyArenaClaimReceipt,
@@ -177,9 +178,13 @@ describe("@assay/bloxchain-guard", () => {
 
     await withMockRpc(
       (method, params) => {
+        if (method === "eth_blockNumber") {
+          return "0x64";
+        }
         if (method === "eth_getTransactionReceipt") {
           return {
             status: "0x1",
+            blockNumber: "0x64",
             logs: [
               {
                 address: arenaAddr,
@@ -222,6 +227,19 @@ describe("@assay/bloxchain-guard", () => {
           roundId: 99n,
         });
         expect(wrongRound.verified).toBe(false);
+
+        const insufficientConf = await verifyArenaBondReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash,
+          roundId: 1n,
+          minConfirmations: 2,
+        });
+        expect(insufficientConf.verified).toBe(false);
+        expect(insufficientConf.reason).toContain("confirmation");
+
+        const latestId = await readLatestArenaRoundId(rpcUrl, arenaAddr);
+        expect(latestId).toBe(1n);
 
         const summary = await readLiveArenaRoundFromChain({
           rpcUrl,
@@ -287,6 +305,9 @@ describe("@assay/bloxchain-guard", () => {
 
     await withMockRpc(
       (method, params) => {
+        if (method === "eth_blockNumber") {
+          return "0x64";
+        }
         if (method === "eth_call") {
           const callObj = params[0] as { data?: string };
           if (callObj.data?.startsWith(govSelector)) {
@@ -314,6 +335,7 @@ describe("@assay/bloxchain-guard", () => {
           if (hash.endsWith("01")) {
             return {
               status: "0x1",
+              blockNumber: "0x64",
               from: govAddr,
               logs: [{ address: arenaAddr, topics: roundOpenedTopics, data: roundOpenedData }],
             };
@@ -321,6 +343,7 @@ describe("@assay/bloxchain-guard", () => {
           if (hash.endsWith("02")) {
             return {
               status: "0x1",
+              blockNumber: "0x64",
               from: auditorAddr,
               logs: [{ address: arenaAddr, topics: verdictTopics, data: verdictData }],
             };
@@ -328,6 +351,7 @@ describe("@assay/bloxchain-guard", () => {
           if (hash.endsWith("03")) {
             return {
               status: "0x1",
+              blockNumber: "0x64",
               from: govAddr,
               logs: [{ address: arenaAddr, topics: settleTopics, data: settleData }],
             };
@@ -335,6 +359,7 @@ describe("@assay/bloxchain-guard", () => {
           if (hash.endsWith("04")) {
             return {
               status: "0x1",
+              blockNumber: "0x64",
               from: auditorAddr,
               logs: [{ address: arenaAddr, topics: claimTopics, data: claimData }],
             };

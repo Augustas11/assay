@@ -1,5 +1,6 @@
 import {
   computeArenaTargetCommitment,
+  readLatestArenaRoundId,
   verifyArenaBondReceipt,
   verifyArenaClaimReceipt,
   verifyArenaRoundOpenedReceipt,
@@ -9,6 +10,7 @@ import {
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import {
+  consumeArenaTxHash,
   loadClearinghouse,
   persistClearinghouse,
   saveSealedRoundAtomic,
@@ -170,6 +172,12 @@ export async function POST(req: Request) {
             { status: 400 },
           );
         }
+        if (!(await consumeArenaTxHash("open", txHash))) {
+          return NextResponse.json(
+            { error: "Transaction hash has already been processed" },
+            { status: 409 },
+          );
+        }
         roundId = Number(opened.roundId);
       }
 
@@ -205,7 +213,7 @@ export async function POST(req: Request) {
       if (isLive && arenaAddress) {
         const verifiedTx = assertTxHash(body.txHash);
         txHash = verifiedTx;
-        const activeRoundId = BigInt(ch.getState().arenaRound.roundId);
+        const activeRoundId = await readLatestArenaRoundId(rpcUrl, arenaAddress);
         const verified = await verifyArenaBondReceipt({
           rpcUrl,
           arenaAddress,
@@ -216,6 +224,12 @@ export async function POST(req: Request) {
           return NextResponse.json(
             { error: verified.reason ?? "Bond transaction could not be verified on-chain" },
             { status: 400 },
+          );
+        }
+        if (!(await consumeArenaTxHash("bond", verifiedTx))) {
+          return NextResponse.json(
+            { error: "Transaction hash has already been processed" },
+            { status: 409 },
           );
         }
         canonicalAuditor = verified.auditor.toLowerCase();
@@ -240,7 +254,7 @@ export async function POST(req: Request) {
       if (isLive && arenaAddress) {
         const verifiedTx = assertTxHash(body.txHash);
         txHash = verifiedTx;
-        const activeRoundId = BigInt(ch.getState().arenaRound.roundId);
+        const activeRoundId = await readLatestArenaRoundId(rpcUrl, arenaAddress);
         const verified = await verifyArenaVerdictReceipt({
           rpcUrl,
           arenaAddress,
@@ -251,6 +265,12 @@ export async function POST(req: Request) {
           return NextResponse.json(
             { error: verified.reason ?? "VerdictSubmitted transaction could not be verified" },
             { status: 400 },
+          );
+        }
+        if (!(await consumeArenaTxHash("submit", verifiedTx))) {
+          return NextResponse.json(
+            { error: "Transaction hash has already been processed" },
+            { status: 409 },
           );
         }
         const mapped = CODE_TO_VERDICT[verified.verdict as 1 | 2 | 3];
@@ -300,6 +320,12 @@ export async function POST(req: Request) {
         if (!mapped) {
           return NextResponse.json({ error: "Invalid on-chain settlement verdict" }, { status: 400 });
         }
+        if (!(await consumeArenaTxHash("settle", verifiedTx))) {
+          return NextResponse.json(
+            { error: "Transaction hash has already been processed" },
+            { status: 409 },
+          );
+        }
         groundTruth = mapped;
         roundId = Number(activeRoundId);
       }
@@ -335,6 +361,12 @@ export async function POST(req: Request) {
             { status: 400 },
           );
         }
+        if (!(await consumeArenaTxHash("claim", txHash))) {
+          return NextResponse.json(
+            { error: "Transaction hash has already been processed" },
+            { status: 409 },
+          );
+        }
       }
       const arenaRound = ch.recordClaimTx(txHash);
       await persistClearinghouse(ch);
@@ -365,9 +397,10 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   } catch (err) {
+    console.error("[/api/arena]", err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Arena action failed" },
-      { status: 400 },
+      { error: "Arena request failed" },
+      { status: 500 },
     );
   }
 }

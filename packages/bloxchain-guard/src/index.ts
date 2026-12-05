@@ -164,11 +164,27 @@ async function fetchArenaReceiptAndLogs(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
+  minConfirmations?: number;
 }) {
   const client = makeRpcClient(params.rpcUrl);
   const receipt = await client.getTransactionReceipt({ hash: params.txHash });
   if (receipt.status !== "success") {
     return { ok: false as const, reason: "On-chain transaction reverted", receipt, client };
+  }
+  const minConfs = params.minConfirmations ?? 1;
+  if (minConfs > 0) {
+    const latestBlock = await client.getBlockNumber();
+    if (
+      latestBlock < receipt.blockNumber ||
+      latestBlock - receipt.blockNumber + 1n < BigInt(minConfs)
+    ) {
+      return {
+        ok: false as const,
+        reason: `Transaction requires at least ${minConfs} confirmation(s)`,
+        receipt,
+        client,
+      };
+    }
   }
   const arenaLower = params.arenaAddress.toLowerCase();
   const decodedLogs: Array<{ eventName: string; args: Record<string, unknown> }> = [];
@@ -202,6 +218,20 @@ export async function readArenaGovernance(params: {
     abi: ASSAY_ARENA_ABI,
     functionName: "governance",
   })) as `0x${string}`;
+}
+
+/** Read current latest opened roundId (`nextRoundId() - 1`, minimum 1) from `AssayArena`. */
+export async function readLatestArenaRoundId(
+  rpcUrl: string,
+  arenaAddress: `0x${string}`,
+): Promise<bigint> {
+  const client = makeRpcClient(rpcUrl);
+  const nextId = (await client.readContract({
+    address: arenaAddress,
+    abi: ASSAY_ARENA_ABI,
+    functionName: "nextRoundId",
+  })) as bigint;
+  return nextId > 1n ? nextId - 1n : 1n;
 }
 
 /** Check on-chain whether `auditor` has posted a bond in `roundId`. */
@@ -242,6 +272,7 @@ export async function verifyArenaBondReceipt(params: {
   txHash: `0x${string}`;
   roundId: bigint;
   expectedAuditor?: `0x${string}`;
+  minConfirmations?: number;
 }): Promise<{
   verified: boolean;
   auditor?: `0x${string}`;
@@ -279,6 +310,7 @@ export async function verifyArenaRoundOpenedReceipt(params: {
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
   requireGovernanceSender?: boolean;
+  minConfirmations?: number;
 }): Promise<{
   verified: boolean;
   roundId?: bigint;
@@ -329,6 +361,7 @@ export async function verifyArenaVerdictReceipt(params: {
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
   roundId: bigint;
+  minConfirmations?: number;
 }): Promise<{
   verified: boolean;
   auditor?: `0x${string}`;
@@ -371,6 +404,7 @@ export async function verifyArenaSettledReceipt(params: {
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
   roundId: bigint;
+  minConfirmations?: number;
 }): Promise<{
   verified: boolean;
   groundTruthVerdict?: number;
@@ -414,6 +448,7 @@ export async function verifyArenaClaimReceipt(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
+  minConfirmations?: number;
 }): Promise<{
   verified: boolean;
   recipient?: `0x${string}`;

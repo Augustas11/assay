@@ -9,6 +9,7 @@ import { dirname } from "node:path";
 const globalKey = "__assay_clearinghouse__" as const;
 const sealedMemKey = "__assay_sealed_mem__" as const;
 const nonceMemKey = "__assay_nonce_mem__" as const;
+const txMemKey = "__assay_tx_mem__" as const;
 const KV_STATE_KEY = "assay:state:v1";
 
 function kvConfig(): { url: string; token: string } | null {
@@ -97,6 +98,12 @@ function getMemNonceMap(): Map<string, number> {
   const g = globalThis as unknown as Record<string, Map<string, number> | undefined>;
   if (!g[nonceMemKey]) g[nonceMemKey] = new Map();
   return g[nonceMemKey]!;
+}
+
+function getMemTxSet(): Set<string> {
+  const g = globalThis as unknown as Record<string, Set<string> | undefined>;
+  if (!g[txMemKey]) g[txMemKey] = new Set();
+  return g[txMemKey]!;
 }
 
 export function getClearinghouse(): AssayClearinghouse {
@@ -207,6 +214,26 @@ export async function consumeRevealNonce(nonce: string): Promise<boolean> {
   }
   if (map.has(nonce)) return false;
   map.set(nonce, now + 300_000);
+  return true;
+}
+
+/** Single-use Arena txHash guard keyed per action to prevent cross-action or duplicate tx replay. */
+export async function consumeArenaTxHash(action: string, txHash: string): Promise<boolean> {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+    return false;
+  }
+  const normalized = `${action}:${txHash.toLowerCase()}`;
+  const kv = kvConfig();
+  if (kv) {
+    const res = await kvCommand(["SET", `assay:tx:${normalized}`, "1", "EX", 2_592_000, "NX"]);
+    return res === "OK";
+  }
+  if (isLivePersistenceRequired()) {
+    throw new Error("KV persistence is required for transaction replay protection in live mode");
+  }
+  const set = getMemTxSet();
+  if (set.has(normalized)) return false;
+  set.add(normalized);
   return true;
 }
 

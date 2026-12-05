@@ -23,5 +23,22 @@ export async function GET() {
       // Keep cached KV snapshot available when public RPC is transiently unavailable
     }
   }
-  return NextResponse.json(serializeJsonSafe(ch.getState()));
+  const full = ch.getState();
+  const publicState = {
+    auditorEns: full.auditorEns,
+    simulateMode: full.simulateMode,
+    runtimeStatus: full.runtimeStatus,
+    providers: full.providers,
+    bundles: full.bundles,
+    scorecards: full.scorecards,
+    viralCards: full.viralCards,
+    ensFleet: full.ensFleet,
+    escrows: full.escrows,
+    bloxchainPolicy: full.bloxchainPolicy,
+    hcsMessages: full.hcsMessages,
+    pnlSummary: full.pnlSummary,
+    arenaRound: full.arenaRound,
+    leaderboard: full.leaderboard,
+  };
+  return NextResponse.json(serializeJsonSafe(publicState));
 }
