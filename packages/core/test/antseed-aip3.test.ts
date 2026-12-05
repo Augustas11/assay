@@ -65,16 +65,42 @@ function makeOpenAiPayload(
 
 function answerForPrompt(
   prompt: string,
-  variant: "exact" | "wrong_gcd" | "drifted" | "swapped" = "exact",
+  variant: "exact" | "wrong_gcd" | "drifted" | "swapped" | "cheap_gaming" = "exact",
 ): string {
   if (variant === "wrong_gcd" && prompt.includes("gcd(84, 30)")) {
     return "The result is 12.";
+  }
+  if (variant === "cheap_gaming") {
+    if (prompt.includes("gcd(84, 30)")) return "The integer result is 6.";
+    if (prompt.includes("binary search")) return "Binary search runs in O(log n) time.";
+    if (prompt.includes("13 << 2")) return "13 << 2 equals 52 in decimal.";
+    if (prompt.includes("hash table")) {
+      return "Buckets hold a linked list chain when items collide.";
+    }
+    if (prompt.includes("TCP")) {
+      return "Client sends SYN, host answers SYN-ACK, client replies ACK.";
+    }
+    if (prompt.includes("MVCC")) {
+      return "Readers see an older snapshot version so reads never lock writes.";
+    }
+    if (prompt.includes("Diffie-Hellman")) {
+      return "Ephemeral session keys rotate often so long-term key compromise cannot unlock old sessions.";
+    }
+    if (prompt.includes("Raft")) {
+      return "Leaders need a majority quorum before committing entries so old logs survive elections.";
+    }
+    return "Each variable is assigned once and phi merges incoming control paths cleanly.";
   }
   if (variant === "swapped") {
     if (prompt.includes("gcd(84, 30)")) return "About six or maybe another factor.";
     if (prompt.includes("binary search")) return "Usually fast, something like O(log n) steps.";
     if (prompt.includes("13 << 2")) return "Bitwise shift gives 52 overall.";
-    return "Collisions are stored cleanly inside dynamic arrays per slot.";
+    if (prompt.includes("hash table")) return "Collisions are stored cleanly inside dynamic arrays per slot.";
+    if (prompt.includes("TCP")) return "Packets connect using a brief SYN handshake and final ACK.";
+    if (prompt.includes("MVCC")) return "Multiple snapshot copies isolate concurrent read and write tasks.";
+    if (prompt.includes("Diffie-Hellman")) return "Temporary ephemeral key exchange protects historical session traffic upon compromise.";
+    if (prompt.includes("Raft")) return "A leader obtains majority quorum support to safely commit logs.";
+    return "Variables take one single assigned name alongside phi selectors for optimizer passes.";
   }
   if (prompt.includes("gcd(84, 30)")) {
     return variant === "drifted" ? "The integer result is 6" : "The integer result is 6.";
@@ -89,9 +115,34 @@ function answerForPrompt(
       ? "13 << 2 equals 52 in binary arithmetic."
       : "13 << 2 equals 52 in decimal.";
   }
+  if (prompt.includes("TCP")) {
+    return variant === "drifted"
+      ? "First the client transmits a SYN packet to initiate a connection, and the server responds with SYN-ACK. Then the client sends an ACK packet so both sides confirm sequence numbers."
+      : "First the client transmits a SYN packet to initiate a connection, and the server responds with SYN-ACK. Finally the client sends an ACK segment so both endpoints confirm sequence numbers.";
+  }
+  if (prompt.includes("MVCC")) {
+    return variant === "drifted"
+      ? "MVCC keeps multiple timestamped tuple versions so each transaction reads from a consistent snapshot without blocking writers. Writers create a new version rather than overwriting rows in place, avoiding read-write lock contention."
+      : "MVCC keeps multiple timestamped tuple versions so each transaction reads from a consistent snapshot without blocking writers. Writers append a new version rather than overwriting rows in place, eliminating read-write lock contention.";
+  }
+  if (prompt.includes("Diffie-Hellman")) {
+    return variant === "drifted"
+      ? "Ephemeral ECDHE negotiates fresh session key material per handshake and discards the ephemeral secret immediately afterward. Hence future compromise of the static identity key cannot decrypt previously captured session traffic."
+      : "Ephemeral ECDHE negotiates fresh session key material per handshake and discards the temporary secret immediately afterward. Therefore future compromise of the static identity key cannot decrypt previously recorded session traffic.";
+  }
+  if (prompt.includes("Raft")) {
+    return variant === "drifted"
+      ? "Raft requires a strict majority quorum to ensure that every committed entry survives subsequent leader elections. Any new quorum intersects the previous majority by at least one node holding the latest committed log."
+      : "Raft requires a strict majority quorum to guarantee that every committed entry survives subsequent leader elections. Any new quorum intersects the prior majority by at least one node holding the newest committed log.";
+  }
+  if (prompt.includes("Static Single Assignment")) {
+    return variant === "drifted"
+      ? "In SSA form each variable is assigned exactly once, converting variable usage directly into explicit def-use chains without mutable variables. At control-flow merges, phi nodes select the active variable version so compiler passes operate globally."
+      : "In SSA form each variable is assigned exactly once, converting variable usage directly into explicit def-use chains without mutable registers. At control-flow joins, phi nodes select the active variable version so compiler optimizations operate globally.";
+  }
   return variant === "drifted"
-    ? "Each hash bucket points to a linked list node chain containing every key whose hash maps to that specific bucket."
-    : "Each hash bucket stores a linked list of entries, so keys colliding on the same index are appended to that bucket's chain.";
+    ? "Each hash bucket stores a linked list chain of keys whose hash maps into that specific bucket. Lookups walk only that bucket chain until locating the matching entry."
+    : "Each hash bucket stores a linked list chain of keys whose hash indexes into that specific bucket. Lookups traverse only that bucket chain until locating the matching entry.";
 }
 
 async function withHttpServer(
@@ -286,9 +337,9 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
           maxRetries: 2,
         });
         expect(maxInFlight).toBe(1);
-        expect(calls).toBe(5);
+        expect(calls).toBe(10);
         expect(res.scorecard.capabilityProbePassed).toBe(true);
-        expect(res.diagnostics.targetReasoningTraces).toBe(4);
+        expect(res.diagnostics.targetReasoningTraces).toBe(9);
       },
     );
   });
@@ -361,8 +412,12 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             });
             expect(res.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
             expect(res.diagnostics.reasoningParity).toBe("MISSING_ON_TARGET");
-            expect(res.diagnostics.referenceAgreementRate).toBeLessThan(0.8);
-            expect(res.diagnostics.referenceAgreementRate).toBeGreaterThanOrEqual(0.45);
+            expect(res.diagnostics.referenceAgreementRate).toBeLessThan(
+              res.diagnostics.calibratedConsistentThreshold!,
+            );
+            expect(res.diagnostics.referenceAgreementRate).toBeGreaterThanOrEqual(
+              res.diagnostics.calibratedSwapThreshold!,
+            );
             expect(res.verdict).toBe("DIFF");
             expect(res.scorecard.verdict).toBe("QUANT_DRIFT");
           },
@@ -389,7 +444,9 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
               referenceEndpoint: referenceUrl,
             });
             expect(res.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
-            expect(res.diagnostics.referenceAgreementRate).toBeLessThan(0.45);
+            expect(res.diagnostics.referenceAgreementRate).toBeLessThan(
+              res.diagnostics.calibratedSwapThreshold!,
+            );
             expect(res.verdict).toBe("DIFF");
             expect(res.scorecard.verdict).toBe("MODEL_SWAP");
           },
@@ -520,9 +577,9 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
           modelId: "zai-org/glm-5.3-flash-uncensored",
           sellerEndpoint: url,
         });
-        // Probe 1 hits HTTP 400 once, retries cleanly, and probes 2..4 skip logprobs (5 calls total).
+        // Probe 1 hits HTTP 400 once, retries cleanly, and probes 2..9 skip logprobs (10 calls total).
         expect(rejectedCalls).toBe(1);
-        expect(totalCalls).toBe(5);
+        expect(totalCalls).toBe(10);
         expect(res.scorecard.capabilityProbePassed).toBe(true);
         expect(res.diagnostics.findings.some((f) => f.includes("rejected logprobs"))).toBe(true);
       },
@@ -537,10 +594,10 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
       (_req, res, rawBody) => {
         const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
         const prompt = body.messages?.[0]?.content ?? "";
-        const pass = Math.floor(refCallIdx / 4);
+        const pass = Math.floor(refCallIdx / 9);
         refCallIdx += 1;
 
-        // Pass 0 (target run), Pass 1 (ref pass 1), Pass 2 (ref pass 2) alternate slightly on 3 probes -> ~67% self-agreement
+        // Pass 0 (target run), Pass 1 (ref pass 1), Pass 2 (ref pass 2) alternate slightly on differential probes -> ~75% self-agreement
         const answer =
           pass % 2 === 0
             ? answerForPrompt(prompt, "exact")
@@ -554,16 +611,16 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
         res.end(JSON.stringify(payload));
       },
       async (noisySelfUrl) => {
-        // Control run against itself must pass as CONSISTENT despite ~67% ref self-agreement
+        // Control run against itself must pass as CONSISTENT despite ~75% ref self-agreement
         const controlRes = await verifier.runAudit({
           modelId: "zai-org/glm-5.3-flash-uncensored",
           sellerEndpoint: noisySelfUrl,
           referenceEndpoint: noisySelfUrl,
         });
         expect(controlRes.diagnostics.verificationMode).toBe("REFERENCE_DIFFERENTIAL");
-        expect(controlRes.diagnostics.referenceSelfAgreement).toBeLessThan(0.8);
-        expect(controlRes.diagnostics.referenceSelfAgreement).toBeGreaterThan(0.5);
-        expect(controlRes.diagnostics.calibratedConsistentThreshold).toBeLessThan(0.8);
+        expect(controlRes.diagnostics.referenceSelfAgreement).toBeLessThan(0.85);
+        expect(controlRes.diagnostics.referenceSelfAgreement).toBeGreaterThanOrEqual(0.55);
+        expect(controlRes.diagnostics.calibratedConsistentThreshold).toBeLessThan(0.85);
         expect(controlRes.diagnostics.referenceAgreementRate).toBeGreaterThanOrEqual(
           controlRes.diagnostics.calibratedConsistentThreshold!,
         );
@@ -573,7 +630,7 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
     );
   });
 
-  it("flags PARTIAL_MISMATCH when target returns reasoning on 2/4 probes vs 4/4 on reference", async () => {
+  it("flags PARTIAL_MISMATCH when target returns reasoning on 2/9 probes vs 9/9 on reference", async () => {
     const verifier = createAssayAip3Verifier();
     let targetIdx = 0;
 
@@ -610,10 +667,10 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
               referenceEndpoint: refUrl,
             });
             expect(res.diagnostics.targetReasoningTraces).toBe(2);
-            expect(res.diagnostics.referenceReasoningTraces).toBe(4);
+            expect(res.diagnostics.referenceReasoningTraces).toBe(9);
             expect(res.diagnostics.reasoningParity).toBe("PARTIAL_MISMATCH");
             expect(
-              res.diagnostics.findings.some((f) => f.includes("2/4") && f.includes("4/4")),
+              res.diagnostics.findings.some((f) => f.includes("2/9") && f.includes("9/9")),
             ).toBe(true);
           },
         );
@@ -720,7 +777,7 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
               referenceEndpoint: refUrl,
             });
             expect(res.diagnostics.referenceAgreementRate).toBe(1);
-            expect(res.diagnostics.targetReasoningTraces).toBe(4);
+            expect(res.diagnostics.targetReasoningTraces).toBe(9);
             expect(res.diagnostics.reasoningParity).toBe("MATCH");
             expect(res.scorecard.verdict).toBe("CONSISTENT");
           },
@@ -756,7 +813,7 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
               sellerEndpoint: reasoningFieldUrl,
               referenceEndpoint: refUrl,
             });
-            expect(res.diagnostics.targetReasoningTraces).toBe(4);
+            expect(res.diagnostics.targetReasoningTraces).toBe(9);
             expect(res.diagnostics.reasoningParity).toBe("MATCH");
             expect(res.scorecard.verdict).toBe("CONSISTENT");
           },
@@ -851,7 +908,7 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
                 firstRun.eip712Signer!,
               ),
             ).toBe(true);
-            expect(firstRun.referenceCache?.probes).toHaveLength(4);
+            expect(firstRun.referenceCache?.probes).toHaveLength(9);
             const callsBeforeCacheReuse = refChatCalls;
 
             const cachedRun = await verifier.runAudit({
@@ -863,6 +920,120 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             expect(refChatCalls).toBe(callsBeforeCacheReuse);
             expect(cachedRun.verdict).toBe("SAME");
             expect(cachedRun.ed25519PublicKeyPem).toBe(keypair.publicKeyPem);
+          },
+        );
+      },
+    );
+  });
+
+  it("blocks cheap-model gaming when short trivia probes match identically but open-ended prose diverges (P0-8)", async () => {
+    const verifier = createAssayAip3Verifier();
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "Qwen/Qwen2.5-72B-Instruct",
+            }),
+          ),
+        );
+      },
+      async (refUrl) => {
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "cheap_gaming");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify(
+                makeOpenAiPayload(answer, 1.0, -0.05, {
+                  includeLogprobs: false,
+                  model: "Qwen/Qwen2.5-72B-Instruct",
+                }),
+              ),
+            );
+          },
+          async (gamingTargetUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-72B-Instruct",
+              sellerEndpoint: gamingTargetUrl,
+              referenceEndpoint: refUrl,
+            });
+            expect(res.scorecard.capabilityProbePassed).toBe(true);
+            expect(res.scorecard.verdict).not.toBe("CONSISTENT");
+            expect(res.verdict).toBe("DIFF");
+            expect(["MODEL_SWAP", "QUANT_DRIFT"]).toContain(res.scorecard.verdict);
+          },
+        );
+      },
+    );
+  });
+
+  it("fails closed as UNDETERMINED when reference self-consistency falls below 0.55 floor (P0-8)", async () => {
+    const verifier = createAssayAip3Verifier();
+    let refCalls = 0;
+    const altPass2Answers = [
+      "Buckets store chained pointers inside secondary overflow linked tables.",
+      "Connection setup exchanges initial flags prior to acknowledged delivery.",
+      "Transactions isolate concurrent readers via timestamped tuple versions without locks.",
+      "Short-lived keys ensure past sessions stay safe after server compromise.",
+      "Consensus commits require majority agreement across cluster leader voters.",
+      "Compilers assign unique variable versions with merge functions across blocks.",
+    ];
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const prompt = body.messages?.[0]?.content ?? "";
+        const pass = Math.floor(refCalls / 9);
+        refCalls += 1;
+        const idx = pass === 0 ? 0 : (refCalls - 1) % altPass2Answers.length;
+        const answer =
+          pass === 0
+            ? answerForPrompt(prompt, "exact")
+            : prompt.includes("gcd") || prompt.includes("binary") || prompt.includes("13 <<")
+              ? answerForPrompt(prompt, "exact")
+              : `Unstable variant ${refCalls}: ${altPass2Answers[idx]}`;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "zai-org/glm-5.3-flash-uncensored",
+            }),
+          ),
+        );
+      },
+      async (unstableRefUrl) => {
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify(
+                makeOpenAiPayload(answer, 1.0, -0.05, {
+                  includeLogprobs: false,
+                  model: "zai-org/glm-5.3-flash-uncensored",
+                }),
+              ),
+            );
+          },
+          async (targetUrl) => {
+            const res = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              sellerEndpoint: targetUrl,
+              referenceEndpoint: unstableRefUrl,
+            });
+            expect(res.diagnostics.referenceSelfAgreement).toBeLessThan(0.55);
+            expect(res.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
+            expect(res.verdict).toBe("UNDETERMINED");
+            expect(
+              res.diagnostics.findings.some((f) => f.includes("55.0% floor")),
+            ).toBe(true);
           },
         );
       },

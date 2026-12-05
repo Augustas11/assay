@@ -26,11 +26,31 @@ function answerForPrompt(prompt: string, mode: "honest" | "swapped" = "honest"):
     if (prompt.includes("gcd(84, 30)")) return "Around twelve probably.";
     if (prompt.includes("binary search")) return "Linear scan time complexity.";
     if (prompt.includes("13 << 2")) return "Bitshift gives 99.";
-    return "Dynamic open addressing replaces buckets entirely.";
+    if (prompt.includes("hash table")) return "Dynamic open addressing replaces buckets entirely.";
+    if (prompt.includes("TCP")) return "Datagrams arrive without any initial handshake flags.";
+    if (prompt.includes("MVCC")) return "Global exclusive mutex locks freeze every concurrent table access.";
+    if (prompt.includes("Diffie-Hellman")) return "Static long-term RSA certificates decrypt every historic transcript later.";
+    if (prompt.includes("Raft")) return "Single minority replicas commit arbitrarily without quorum consensus.";
+    return "Mutable global registers overwrite names repeatedly without phi junctions.";
   }
   if (prompt.includes("gcd(84, 30)")) return "The integer result is 6.";
   if (prompt.includes("binary search")) return "Binary search runs in O(log n) time.";
   if (prompt.includes("13 << 2")) return "13 << 2 equals 52 in decimal.";
+  if (prompt.includes("TCP")) {
+    return "The client sends SYN, the server replies SYN-ACK, and the client returns ACK to synchronize sequence numbers.";
+  }
+  if (prompt.includes("MVCC")) {
+    return "MVCC maintains multiple row snapshot versions so concurrent read and write transactions do not block each other.";
+  }
+  if (prompt.includes("Diffie-Hellman")) {
+    return "Ephemeral ECDHE discards session key material after handshake, protecting old sessions from static key compromise.";
+  }
+  if (prompt.includes("Raft")) {
+    return "A Raft leader requires a strict majority quorum before committing a log entry so elections preserve committed data.";
+  }
+  if (prompt.includes("Static Single Assignment")) {
+    return "In SSA form each variable is assigned once and phi nodes merge incoming values at control-flow joins.";
+  }
   return "Each hash bucket stores a linked list of colliding entries appended to that chain.";
 }
 
@@ -331,7 +351,7 @@ describe("Assay standalone CLI", () => {
           "--json",
         ]);
         expect(first.code).toBe(0);
-        expect(getRefCalls()).toBe(8);
+        expect(getRefCalls()).toBe(18);
 
         resetRefCalls();
         const batch = await runCli([

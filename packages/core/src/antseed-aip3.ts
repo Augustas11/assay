@@ -141,10 +141,14 @@ export interface Aip3AuditResult {
   referenceCache?: ReferenceDifferentialCache;
 }
 
+export const MIN_REFERENCE_SELF_AGREEMENT = 0.55;
+
 export interface LiveProbePrompt {
   id: string;
   prompt: string;
   expectedSubstrings: string[];
+  /** Whether to include in open-ended differential text-agreement scoring (default true). */
+  includeInDifferential?: boolean;
 }
 
 export const DEFAULT_LIVE_PROBES: readonly LiveProbePrompt[] = [
@@ -152,25 +156,80 @@ export const DEFAULT_LIVE_PROBES: readonly LiveProbePrompt[] = [
     id: "arith-gcd",
     prompt: "Compute gcd(84, 30) and reply concisely with the integer result.",
     expectedSubstrings: ["6"],
+    includeInDifferential: false,
   },
   {
     id: "code-binary-search",
     prompt:
       "In Python, what time complexity is binary search on a sorted list? Answer briefly.",
     expectedSubstrings: ["O(log n)", "log"],
+    includeInDifferential: false,
   },
   {
     id: "reasoning-bitshift",
     prompt: "What is 13 << 2 in binary arithmetic? Reply with the decimal number.",
     expectedSubstrings: ["52"],
+    includeInDifferential: false,
   },
   {
     id: "struct-hash-chaining",
     prompt:
       "Explain in two concise sentences how a hash table resolves collisions using separate chaining.",
     expectedSubstrings: ["bucket", "chain", "linked", "list"],
+    includeInDifferential: true,
+  },
+  {
+    id: "sys-tcp-handshake",
+    prompt:
+      "Explain the TCP three-way handshake in two concise sentences, covering SYN, SYN-ACK, and ACK.",
+    expectedSubstrings: ["SYN", "ACK"],
+    includeInDifferential: true,
+  },
+  {
+    id: "db-mvcc-isolation",
+    prompt:
+      "Explain in two concise sentences how MVCC (multi-version concurrency control) avoids read-write locks in databases.",
+    expectedSubstrings: ["version", "snapshot", "read", "write"],
+    includeInDifferential: true,
+  },
+  {
+    id: "sec-tls-forward-secrecy",
+    prompt:
+      "Explain in two concise sentences why ephemeral Diffie-Hellman (ECDHE) provides forward secrecy in TLS.",
+    expectedSubstrings: ["ephemeral", "key", "session", "compromise"],
+    includeInDifferential: true,
+  },
+  {
+    id: "dist-raft-quorum",
+    prompt:
+      "Explain in two concise sentences why Raft requires a strict majority quorum before committing a log entry.",
+    expectedSubstrings: ["majority", "quorum", "leader", "commit"],
+    includeInDifferential: true,
+  },
+  {
+    id: "comp-ssa-form",
+    prompt:
+      "Explain in two concise sentences how Static Single Assignment (SSA) form and phi nodes simplify compiler dataflow analysis.",
+    expectedSubstrings: ["single", "assigned", "phi", "variable"],
+    includeInDifferential: true,
   },
 ];
+
+function calibrateDifferentialThresholds(referenceSelfAgreement?: number): {
+  consistentThreshold: number;
+  swapThreshold: number;
+} {
+  if (typeof referenceSelfAgreement !== "number") {
+    return { consistentThreshold: 0.9, swapThreshold: 0.6 };
+  }
+  const consistentThreshold = Number(
+    Math.min(0.92, Math.max(0.6, referenceSelfAgreement * 0.9)).toFixed(4),
+  );
+  const swapThreshold = Number(
+    Math.min(0.6, Math.max(0.35, referenceSelfAgreement * 0.6)).toFixed(4),
+  );
+  return { consistentThreshold, swapThreshold };
+}
 
 interface OpenAiChatResponse {
   model?: string;
@@ -938,6 +997,14 @@ function buildDiagnosticsFindings(params: {
       );
     }
     if (
+      typeof params.referenceSelfAgreement === "number" &&
+      params.referenceSelfAgreement < MIN_REFERENCE_SELF_AGREEMENT
+    ) {
+      findings.push(
+        `Reference deployment self-consistency (${(params.referenceSelfAgreement * 100).toFixed(1)}%) fell below minimum ${(MIN_REFERENCE_SELF_AGREEMENT * 100).toFixed(1)}% floor; refusing to endorse consistency from an unstable baseline.`,
+      );
+    }
+    if (
       (params.verdict === "QUANT_DRIFT" || params.verdict === "MODEL_SWAP") &&
       params.modelIdStatus !== "VARIANT_MISMATCH"
     ) {
@@ -1073,9 +1140,20 @@ export async function probeOpenAiCompatibleEndpoint(
     }
 
     referenceSelfAgreement = ctx.referenceCache.referenceSelfAgreement;
+    const defaultThresholds = calibrateDifferentialThresholds(referenceSelfAgreement);
     calibratedConsistentThreshold =
-      ctx.referenceCache.calibratedConsistentThreshold ?? 0.8;
-    calibratedSwapThreshold = ctx.referenceCache.calibratedSwapThreshold ?? 0.45;
+      ctx.referenceCache.calibratedConsistentThreshold ??
+      defaultThresholds.consistentThreshold;
+    calibratedSwapThreshold =
+      ctx.referenceCache.calibratedSwapThreshold ?? defaultThresholds.swapThreshold;
+
+    const differentialIndices = DEFAULT_LIVE_PROBES.map((p, idx) =>
+      p.includeInDifferential !== false ? idx : -1,
+    ).filter((idx) => idx >= 0);
+    const activeIndices =
+      differentialIndices.length > 0
+        ? differentialIndices
+        : DEFAULT_LIVE_PROBES.map((_, idx) => idx);
 
     const agreements = targetOutcomes.map((targetOut, idx) => {
       const refEntry = matchedCached[idx];
@@ -1089,10 +1167,17 @@ export async function probeOpenAiCompatibleEndpoint(
       return score;
     });
 
-    const exactCount = targetOutcomes.filter((targetOut, idx) => {
-      const a = targetOut.response.trim().replace(/\s+/g, " ").toLowerCase();
+    const diffAgreements = activeIndices.map((idx) => agreements[idx]);
+    const exactCount = activeIndices.filter((idx) => {
+      const a = targetOutcomes[idx].response
+        .trim()
+        .replace(/\s+/g, " ")
+        .toLowerCase();
       if (!a) return false;
-      const b1 = matchedCached[idx].response.trim().replace(/\s+/g, " ").toLowerCase();
+      const b1 = matchedCached[idx].response
+        .trim()
+        .replace(/\s+/g, " ")
+        .toLowerCase();
       const b2 = (matchedCached[idx].pass2Response ?? "")
         .trim()
         .replace(/\s+/g, " ")
@@ -1101,17 +1186,25 @@ export async function probeOpenAiCompatibleEndpoint(
     }).length;
 
     referenceAgreementRate = Number(
-      (agreements.reduce((sum, s) => sum + s, 0) / agreements.length).toFixed(6),
+      (
+        diffAgreements.reduce((sum, s) => sum + s, 0) / diffAgreements.length
+      ).toFixed(6),
     );
-    exactMatchRate = Number((exactCount / targetOutcomes.length).toFixed(6));
+    exactMatchRate = Number((exactCount / activeIndices.length).toFixed(6));
 
     const refCapPassed = matchedCached.every((p) => p.capabilityProbePassed);
     if (
       modelIdStatus === "VARIANT_MISMATCH" ||
       (refCapPassed && !targetCapabilityPassed) ||
-      !targetCapabilityPassed ||
-      referenceAgreementRate < calibratedSwapThreshold
+      !targetCapabilityPassed
     ) {
+      differentialVerdictOverride = "MODEL_SWAP";
+    } else if (
+      typeof referenceSelfAgreement === "number" &&
+      referenceSelfAgreement < MIN_REFERENCE_SELF_AGREEMENT
+    ) {
+      differentialVerdictOverride = "INSUFFICIENT_SAMPLES";
+    } else if (referenceAgreementRate < calibratedSwapThreshold) {
       differentialVerdictOverride = "MODEL_SWAP";
     } else if (referenceAgreementRate < calibratedConsistentThreshold) {
       differentialVerdictOverride = "QUANT_DRIFT";
@@ -1214,6 +1307,14 @@ export async function probeOpenAiCompatibleEndpoint(
         reasoningParity = "PARTIAL_MISMATCH";
       }
 
+      const differentialIndices = DEFAULT_LIVE_PROBES.map((p, idx) =>
+        p.includeInDifferential !== false ? idx : -1,
+      ).filter((idx) => idx >= 0);
+      const activeIndices =
+        differentialIndices.length > 0
+          ? differentialIndices
+          : DEFAULT_LIVE_PROBES.map((_, idx) => idx);
+
       const calibrate = ctx.calibrateReference !== false;
       let refOutcomes2: EndpointProbeOutcome[] | undefined;
       if (calibrate) {
@@ -1230,8 +1331,11 @@ export async function probeOpenAiCompatibleEndpoint(
               phase: "reference-calibration-pass-2",
             }),
         );
-        const selfScores = refOutcomes.map((out1, idx) =>
-          computeTextAgreement(out1.response, refOutcomes2![idx].response),
+        const selfScores = activeIndices.map((idx) =>
+          computeTextAgreement(
+            refOutcomes[idx].response,
+            refOutcomes2![idx].response,
+          ),
         );
         referenceSelfAgreement = Number(
           (
@@ -1239,19 +1343,15 @@ export async function probeOpenAiCompatibleEndpoint(
             selfScores.length
           ).toFixed(6),
         );
-        calibratedConsistentThreshold = Number(
-          Math.min(0.8, Math.max(0.55, referenceSelfAgreement * 0.88)).toFixed(
-            4,
-          ),
+        const calibrated = calibrateDifferentialThresholds(
+          referenceSelfAgreement,
         );
-        calibratedSwapThreshold = Number(
-          Math.min(0.45, Math.max(0.3, referenceSelfAgreement * 0.58)).toFixed(
-            4,
-          ),
-        );
+        calibratedConsistentThreshold = calibrated.consistentThreshold;
+        calibratedSwapThreshold = calibrated.swapThreshold;
       } else {
-        calibratedConsistentThreshold = 0.8;
-        calibratedSwapThreshold = 0.45;
+        const uncalibrated = calibrateDifferentialThresholds();
+        calibratedConsistentThreshold = uncalibrated.consistentThreshold;
+        calibratedSwapThreshold = uncalibrated.swapThreshold;
       }
 
       const agreements = targetOutcomes.map((targetOut, idx) => {
@@ -1266,8 +1366,12 @@ export async function probeOpenAiCompatibleEndpoint(
         return score;
       });
 
-      const exactCount = targetOutcomes.filter((targetOut, idx) => {
-        const a = targetOut.response.trim().replace(/\s+/g, " ").toLowerCase();
+      const diffAgreements = activeIndices.map((idx) => agreements[idx]);
+      const exactCount = activeIndices.filter((idx) => {
+        const a = targetOutcomes[idx].response
+          .trim()
+          .replace(/\s+/g, " ")
+          .toLowerCase();
         if (!a) return false;
         const b1 = refOutcomes[idx].response
           .trim()
@@ -1284,10 +1388,11 @@ export async function probeOpenAiCompatibleEndpoint(
 
       referenceAgreementRate = Number(
         (
-          agreements.reduce((sum, score) => sum + score, 0) / agreements.length
+          diffAgreements.reduce((sum, score) => sum + score, 0) /
+          diffAgreements.length
         ).toFixed(6),
       );
-      exactMatchRate = Number((exactCount / targetOutcomes.length).toFixed(6));
+      exactMatchRate = Number((exactCount / activeIndices.length).toFixed(6));
 
       builtReferenceCache = {
         version: 1,
@@ -1312,9 +1417,15 @@ export async function probeOpenAiCompatibleEndpoint(
       if (
         modelIdStatus === "VARIANT_MISMATCH" ||
         (refCapabilityPassed && !targetCapabilityPassed) ||
-        !targetCapabilityPassed ||
-        referenceAgreementRate < calibratedSwapThreshold
+        !targetCapabilityPassed
       ) {
+        differentialVerdictOverride = "MODEL_SWAP";
+      } else if (
+        typeof referenceSelfAgreement === "number" &&
+        referenceSelfAgreement < MIN_REFERENCE_SELF_AGREEMENT
+      ) {
+        differentialVerdictOverride = "INSUFFICIENT_SAMPLES";
+      } else if (referenceAgreementRate < calibratedSwapThreshold) {
         differentialVerdictOverride = "MODEL_SWAP";
       } else if (referenceAgreementRate < calibratedConsistentThreshold) {
         differentialVerdictOverride = "QUANT_DRIFT";
