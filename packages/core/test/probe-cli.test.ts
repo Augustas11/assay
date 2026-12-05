@@ -18,8 +18,9 @@ function serializeAuditJson(value: unknown): string {
 }
 
 function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const { NODE_USE_SYSTEM_CA: _dropSystemCa, ...childEnv } = process.env;
   return new Promise((resolveRun) => {
-    execFile(CLI_PATH, args, { encoding: "utf8" }, (error, stdout, stderr) => {
+    execFile(CLI_PATH, args, { encoding: "utf8", env: childEnv }, (error, stdout, stderr) => {
       const code =
         typeof (error as { code?: number } | null)?.code === "number"
           ? (error as { code: number }).code
@@ -294,7 +295,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 120_000);
+  }, 30_000);
 
   it("verify subcommand pins trust via --pubkey (file or inline PEM) and --expected-signer + explicit EIP-712 domain", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-verify-"));
@@ -408,7 +409,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 120_000);
+  }, 30_000);
 
   it("verify subcommand blocks tampered scorecards, SHA mismatches, cross-binding forgeries, and partial EIP-712 payloads (P0-1)", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-forge-"));
@@ -541,7 +542,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 120_000);
+  }, 30_000);
 
   it("caches reference calibration across runs and batches --targets with zero duplicate reference calls", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-batch-"));
@@ -655,7 +656,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 120_000);
+  }, 30_000);
 
   it("supports custom rotating probe pools via --probes-file, --sample-probes, --probe-seed, and enforces min 8 probes", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-probes-"));
@@ -773,5 +774,5 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 120_000);
+  }, 30_000);
 });
