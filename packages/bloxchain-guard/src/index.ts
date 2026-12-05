@@ -2,7 +2,16 @@ import {
   ensNameToNode,
   type SignedScorecardEnvelope,
 } from "@assay/core";
-import { encodeFunctionData, parseAbi } from "viem";
+import {
+  createPublicClient,
+  decodeEventLog,
+  encodeFunctionData,
+  encodePacked,
+  formatEther,
+  http,
+  keccak256,
+  parseAbi,
+} from "viem";
 
 /**
  * Verified ParticleCS / Bloxchain Protocol v2.0.0 addresses on Sepolia (11155111).
@@ -26,11 +35,62 @@ export const ASSAY_ESCROW_GUARD_ABI = parseAbi([
 ]);
 
 export const ASSAY_ARENA_ABI = parseAbi([
+  "function governance() external view returns (address)",
+  "function nextRoundId() external view returns (uint256)",
+  "function claimableRewards(address auditor) external view returns (uint256)",
+  "function openRound(bytes32 targetCommitment, string claimedModelId, uint256 bondWei, uint64 durationSec) external payable returns (uint256 roundId)",
   "function postBondToEnter(uint256 roundId) external payable",
   "function submitVerdict(uint256 roundId, uint8 verdict, bytes32 scorecardSha256, string toolTag) external",
+  "function settleRound(uint256 roundId, uint8 groundTruthVerdict, string revealedTargetEns, string revealedEndpoint, bytes32 revealSalt) external",
   "function claimRewards() external",
   "function getRoundSummary(uint256 roundId) external view returns (bytes32 targetCommitment, string claimedModelId, uint256 bondWei, uint256 bountyPoolWei, uint64 commitDeadline, bool settled, uint8 consensusVerdict, string revealedTargetEns, uint256 bondedCount)",
+  "event RoundOpened(uint256 indexed roundId, bytes32 indexed targetCommitment, string claimedModelId, uint256 bondWei, uint256 bountyPoolWei, uint64 commitDeadline)",
+  "event BondPosted(uint256 indexed roundId, address indexed auditor, uint256 bondWei)",
+  "event VerdictSubmitted(uint256 indexed roundId, address indexed auditor, uint8 verdict, bytes32 scorecardSha256, string toolTag)",
 ]);
+
+export interface OnChainArenaRoundSummary {
+  roundId: number;
+  targetCommitment: `0x${string}`;
+  claimedModelId: string;
+  bondEth: string;
+  bountyEth: string;
+  commitDeadlineSec: number;
+  settled: boolean;
+  consensusVerdict: number;
+  revealedTargetEns: string;
+  bondedCount: number;
+}
+
+/** Match `AssayArena.sol`: `keccak256(abi.encodePacked(targetEns, endpointUrl, revealSalt))`. */
+export function computeArenaTargetCommitment(
+  targetEns: string,
+  endpointUrl: string,
+  saltHex: `0x${string}`,
+): `0x${string}` {
+  return keccak256(
+    encodePacked(["string", "string", "bytes32"], [targetEns, endpointUrl, saltHex]),
+  );
+}
+
+/** Encode EIP-1193 calldata for `AssayArena.openRound(...)`. */
+export function encodeOpenRoundCalldata(params: {
+  targetCommitment: `0x${string}`;
+  claimedModelId: string;
+  bondWei: bigint;
+  durationSec: bigint;
+}): `0x${string}` {
+  return encodeFunctionData({
+    abi: ASSAY_ARENA_ABI,
+    functionName: "openRound",
+    args: [
+      params.targetCommitment,
+      params.claimedModelId,
+      params.bondWei,
+      params.durationSec,
+    ],
+  });
+}
 
 /** Encode EIP-1193 calldata for `AssayArena.postBondToEnter(roundId)`. */
 export function encodePostBondCalldata(roundId: bigint): `0x${string}` {
@@ -55,12 +115,147 @@ export function encodeSubmitVerdictCalldata(params: {
   });
 }
 
+/** Encode EIP-1193 calldata for `AssayArena.settleRound(...)`. */
+export function encodeSettleRoundCalldata(params: {
+  roundId: bigint;
+  groundTruthVerdict: number;
+  revealedTargetEns: string;
+  revealedEndpoint: string;
+  revealSalt: `0x${string}`;
+}): `0x${string}` {
+  return encodeFunctionData({
+    abi: ASSAY_ARENA_ABI,
+    functionName: "settleRound",
+    args: [
+      params.roundId,
+      params.groundTruthVerdict,
+      params.revealedTargetEns,
+      params.revealedEndpoint,
+      params.revealSalt,
+    ],
+  });
+}
+
 /** Encode EIP-1193 calldata for `AssayArena.claimRewards()`. */
 export function encodeClaimRewardsCalldata(): `0x${string}` {
   return encodeFunctionData({
     abi: ASSAY_ARENA_ABI,
     functionName: "claimRewards",
   });
+}
+
+/** Verify an on-chain `BondPosted` log in a confirmed EVM transaction receipt before unsealing an Arena endpoint. */
+export async function verifyArenaBondReceipt(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  txHash: `0x${string}`;
+  roundId: bigint;
+  expectedAuditor?: `0x${string}`;
+}): Promise<{
+  verified: boolean;
+  auditor?: `0x${string}`;
+  bondWei?: bigint;
+  reason?: string;
+}> {
+  const client = createPublicClient({
+    transport: http(params.rpcUrl, { timeout: 10_000 }),
+  });
+
+  const receipt = await client.getTransactionReceipt({ hash: params.txHash });
+  if (receipt.status !== "success") {
+    return { verified: false, reason: "On-chain transaction reverted" };
+  }
+
+  const arenaLower = params.arenaAddress.toLowerCase();
+  for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== arenaLower) continue;
+    try {
+      const decoded = decodeEventLog({
+        abi: ASSAY_ARENA_ABI,
+        data: log.data,
+        topics: log.topics,
+      });
+      if (decoded.eventName !== "BondPosted") continue;
+      const args = decoded.args as {
+        roundId: bigint;
+        auditor: `0x${string}`;
+        bondWei: bigint;
+      };
+      if (args.roundId !== params.roundId) continue;
+      if (
+        params.expectedAuditor &&
+        args.auditor.toLowerCase() !== params.expectedAuditor.toLowerCase()
+      ) {
+        return {
+          verified: false,
+          reason: `BondPosted auditor ${args.auditor} does not match expected ${params.expectedAuditor}`,
+        };
+      }
+      return {
+        verified: true,
+        auditor: args.auditor,
+        bondWei: args.bondWei,
+      };
+    } catch {
+      // Ignore non-matching event logs
+    }
+  }
+
+  return {
+    verified: false,
+    reason: `No BondPosted log for round #${params.roundId.toString()} in receipt`,
+  };
+}
+
+/** Read the latest opened round directly from `AssayArena` on-chain via EVM JSON-RPC. */
+export async function readLiveArenaRoundFromChain(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+}): Promise<OnChainArenaRoundSummary | null> {
+  const client = createPublicClient({
+    transport: http(params.rpcUrl, { timeout: 10_000 }),
+  });
+
+  const nextId = (await client.readContract({
+    address: params.arenaAddress,
+    abi: ASSAY_ARENA_ABI,
+    functionName: "nextRoundId",
+  })) as bigint;
+
+  if (nextId <= 1n) {
+    return null;
+  }
+
+  const latestId = nextId - 1n;
+  const summary = (await client.readContract({
+    address: params.arenaAddress,
+    abi: ASSAY_ARENA_ABI,
+    functionName: "getRoundSummary",
+    args: [latestId],
+  })) as readonly [
+    `0x${string}`,
+    string,
+    bigint,
+    bigint,
+    bigint,
+    boolean,
+    number,
+    string,
+    bigint,
+  ];
+
+  return {
+    roundId: Number(latestId),
+    targetCommitment: summary[0],
+    claimedModelId: summary[1],
+    bondEth: formatEther(summary[2]),
+    bountyEth: formatEther(summary[3]),
+    commitDeadlineSec: Number(summary[4]),
+    settled: summary[5],
+    consensusVerdict: Number(summary[6]),
+    revealedTargetEns: summary[7],
+    bondedCount: Number(summary[8]),
+  };
 }
 
 export type EscrowAccountStatus =

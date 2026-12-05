@@ -1,14 +1,54 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { encodeAbiParameters, encodeEventTopics, encodeFunctionData } from "viem";
 import { describe, expect, it } from "vitest";
 import { generateSignedDemoEnvelopes } from "@assay/core";
 import {
+  ASSAY_ARENA_ABI,
   BLOXCHAIN_SEPOLIA_ADDRESSES,
+  computeArenaTargetCommitment,
   createInitialEscrowStates,
   encodeClaimRewardsCalldata,
+  encodeOpenRoundCalldata,
   encodePostBondCalldata,
+  encodeSettleRoundCalldata,
   encodeSubmitVerdictCalldata,
   evaluateWatchdogAction,
   getAssayBloxchainPolicy,
+  readLiveArenaRoundFromChain,
+  verifyArenaBondReceipt,
 } from "../src/index.js";
+
+async function withMockRpc(
+  responder: (method: string, params: unknown[]) => unknown,
+  fn: (rpcUrl: string) => Promise<void>,
+) {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as
+        | { id: number; method: string; params?: unknown[] }
+        | Array<{ id: number; method: string; params?: unknown[] }>;
+      const calls = Array.isArray(payload) ? payload : [payload];
+      const out = calls.map((call) => ({
+        jsonrpc: "2.0",
+        id: call.id,
+        result: responder(call.method, call.params ?? []),
+      }));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(Array.isArray(payload) ? out : out[0]));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 describe("@assay/bloxchain-guard", () => {
   it("configures AccountBlox 1s timelock policy and releases vs freezes accurately", async () => {
@@ -53,7 +93,20 @@ describe("@assay/bloxchain-guard", () => {
     expect(swapAfter.lastCalldataPreview).toMatch(/^0x/);
   });
 
-  it("encodes AssayArena postBondToEnter, submitVerdict, and claimRewards calldata", () => {
+  it("encodes all AssayArena lifecycle calldatas and computes target commitments", () => {
+    const commitment = computeArenaTargetCommitment(
+      "mock-seller.providers.assay.eth",
+      "https://seller.example.com/v1/chat/completions",
+      `0x${"11".repeat(32)}`,
+    );
+    expect(commitment).toMatch(/^0x[0-9a-f]{64}$/i);
+
+    const openData = encodeOpenRoundCalldata({
+      targetCommitment: commitment,
+      claimedModelId: "Qwen/Qwen2.5-1.5B-Instruct",
+      bondWei: 5_000_000_000_000_000n,
+      durationSec: 86_400n,
+    });
     const bondData = encodePostBondCalldata(4n);
     const verdictData = encodeSubmitVerdictCalldata({
       roundId: 4n,
@@ -61,12 +114,119 @@ describe("@assay/bloxchain-guard", () => {
       scorecardSha256: `0x${"ab".repeat(32)}`,
       toolTag: "assay-prefill-cli",
     });
+    const settleData = encodeSettleRoundCalldata({
+      roundId: 1n,
+      groundTruthVerdict: 2,
+      revealedTargetEns: "mock-seller.providers.assay.eth",
+      revealedEndpoint: "https://seller.example.com/v1/chat/completions",
+      revealSalt: `0x${"11".repeat(32)}`,
+    });
     const claimData = encodeClaimRewardsCalldata();
 
-    expect(bondData).toMatch(/^0x[0-9a-f]+$/i);
-    expect(bondData.length).toBe(10 + 64);
-    expect(verdictData).toMatch(/^0x[0-9a-f]+$/i);
+    expect(openData).toMatch(/^0x[0-9a-f]+$/i);
+    expect(bondData).toHaveLength(10 + 64);
     expect(verdictData.length).toBeGreaterThan(200);
+    expect(settleData.length).toBeGreaterThan(200);
     expect(claimData).toMatch(/^0x[0-9a-f]{8}$/i);
+  });
+
+  it("verifies BondPosted receipts and reads latest round summary via JSON-RPC", async () => {
+    const arenaAddr = "0x1111111111111111111111111111111111111111" as const;
+    const auditorAddr = "0x2222222222222222222222222222222222222222" as const;
+    const txHash = `0x${"aa".repeat(32)}` as const;
+
+    const topics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "BondPosted",
+      args: { roundId: 1n, auditor: auditorAddr },
+    });
+    const logData = encodeAbiParameters(
+      [{ type: "uint256" }],
+      [5_000_000_000_000_000n],
+    );
+
+    const summaryEncoded = encodeAbiParameters(
+      [
+        { type: "bytes32" },
+        { type: "string" },
+        { type: "uint256" },
+        { type: "uint256" },
+        { type: "uint64" },
+        { type: "bool" },
+        { type: "uint8" },
+        { type: "string" },
+        { type: "uint256" },
+      ],
+      [
+        `0x${"cd".repeat(32)}`,
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        5_000_000_000_000_000n,
+        10_000_000_000_000_000n,
+        1_800_000_000n,
+        false,
+        0,
+        "",
+        1n,
+      ],
+    );
+
+    await withMockRpc(
+      (method, params) => {
+        if (method === "eth_getTransactionReceipt") {
+          return {
+            status: "0x1",
+            logs: [
+              {
+                address: arenaAddr,
+                topics,
+                data: logData,
+              },
+            ],
+          };
+        }
+        if (method === "eth_call") {
+          const callObj = params[0] as { data?: string };
+          const nextRoundSelector = encodeFunctionData({
+            abi: ASSAY_ARENA_ABI,
+            functionName: "nextRoundId",
+          });
+          if (callObj.data?.startsWith(nextRoundSelector)) {
+            // nextRoundId() -> 2
+            return encodeAbiParameters([{ type: "uint256" }], [2n]);
+          }
+          return summaryEncoded;
+        }
+        return null;
+      },
+      async (rpcUrl) => {
+        const verified = await verifyArenaBondReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash,
+          roundId: 1n,
+          expectedAuditor: auditorAddr,
+        });
+        expect(verified.verified).toBe(true);
+        expect(verified.auditor?.toLowerCase()).toBe(auditorAddr.toLowerCase());
+        expect(verified.bondWei).toBe(5_000_000_000_000_000n);
+
+        const wrongRound = await verifyArenaBondReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash,
+          roundId: 99n,
+        });
+        expect(wrongRound.verified).toBe(false);
+
+        const summary = await readLiveArenaRoundFromChain({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+        });
+        expect(summary?.roundId).toBe(1);
+        expect(summary?.claimedModelId).toBe("Qwen/Qwen2.5-1.5B-Instruct");
+        expect(summary?.bondEth).toBe("0.005");
+        expect(summary?.bountyEth).toBe("0.01");
+      },
+    );
   });
 });
