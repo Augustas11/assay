@@ -2,10 +2,11 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { encodeAbiParameters, encodeEventTopics, encodeFunctionData } from "viem";
 import { describe, expect, it } from "vitest";
-import { generateSignedDemoEnvelopes } from "@assay/core";
+import { canonicalizeJson as coreCanonicalizeJson, generateSignedDemoEnvelopes } from "@assay/core";
 import {
   ASSAY_ARENA_ABI,
   BLOXCHAIN_SEPOLIA_ADDRESSES,
+  canonicalizeJson,
   computeArenaTargetCommitment,
   createInitialEscrowStates,
   encodeClaimRewardsCalldata,
@@ -419,5 +420,18 @@ describe("@assay/bloxchain-guard", () => {
         expect(claimRes.amountWei).toBe(15_000_000_000_000_000n);
       },
     );
+  });
+
+  it("includes refundExpiredRound in ASSAY_ARENA_ABI and matches @assay/core canonicalizeJson", () => {
+    const fnNames = ASSAY_ARENA_ABI.filter((item) => item.type === "function").map(
+      (item) => item.name,
+    );
+    expect(fnNames).toContain("refundExpiredRound");
+
+    const sample = {
+      z: 1,
+      a: { y: true, b: [3, -0, "ok"], c: null },
+    };
+    expect(canonicalizeJson(sample)).toBe(coreCanonicalizeJson(sample));
   });
 });

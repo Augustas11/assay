@@ -11,6 +11,8 @@ contract AssayArena {
     uint8 public constant VERDICT_MODEL_SWAP = 3;
     uint64 public constant SETTLE_GRACE = 3 days;
     uint256 public constant MAX_AUDITORS = 128;
+    uint256 public constant MAX_BOND_WEI = 0.001 ether;
+    uint256 public constant MAX_BOUNTY_WEI = 0.01 ether;
 
     struct AuditRound {
         uint256 roundId;
@@ -104,6 +106,8 @@ contract AssayArena {
     ) external payable onlyGovernance returns (uint256 roundId) {
         require(targetCommitment != bytes32(0), "Invalid commitment");
         require(bondWei > 0, "Zero bond");
+        require(bondWei <= MAX_BOND_WEI, "Bond exceeds cap");
+        require(msg.value <= MAX_BOUNTY_WEI, "Bounty exceeds cap");
         require(durationSec > 0, "Zero duration");
 
         roundId = nextRoundId++;
@@ -211,19 +215,7 @@ contract AssayArena {
                 winnerCount
             );
         } else {
-            uint256 len = r.bondedAuditors.length;
-            for (uint256 i = 0; i < len; i++) {
-                address auditor = r.bondedAuditors[i];
-                AuditorSubmission storage sub = submissions[roundId][auditor];
-                if (sub.bonded && sub.bondDeposited > 0) {
-                    uint256 deposit = sub.bondDeposited;
-                    sub.bondDeposited = 0;
-                    claimableRewards[auditor] += deposit;
-                }
-            }
-            if (r.bountyPoolWei > 0) {
-                claimableRewards[r.opener] += r.bountyPoolWei;
-            }
+            slashedCount = _settleNoWinners(roundId, r);
         }
 
         r.settled = true;
@@ -269,6 +261,35 @@ contract AssayArena {
         governance = pendingGovernance;
         pendingGovernance = address(0);
         emit GovernanceTransferred(prev, governance);
+    }
+
+    function _settleNoWinners(
+        uint256 roundId,
+        AuditRound storage r
+    ) internal returns (uint256 slashedCount) {
+        address[] storage auditors = r.bondedAuditors;
+        uint256 len = auditors.length;
+        uint256 forfeitedToOpener = 0;
+        for (uint256 i = 0; i < len; i++) {
+            address auditor = auditors[i];
+            AuditorSubmission storage sub = submissions[roundId][auditor];
+            if (sub.bonded && sub.bondDeposited > 0) {
+                uint256 deposit = sub.bondDeposited;
+                sub.bondDeposited = 0;
+                if (sub.submitted) {
+                    claimableRewards[auditor] += deposit;
+                } else {
+                    sub.slashed = true;
+                    leaderboardStats[auditor].slashedCount += 1;
+                    slashedCount += 1;
+                    forfeitedToOpener += deposit;
+                }
+            }
+        }
+        uint256 openerTotal = r.bountyPoolWei + forfeitedToOpener;
+        if (openerTotal > 0) {
+            claimableRewards[r.opener] += openerTotal;
+        }
     }
 
     function _countWinners(

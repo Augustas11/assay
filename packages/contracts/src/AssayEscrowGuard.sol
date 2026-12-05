@@ -51,6 +51,7 @@ contract AssayEscrowGuard {
     mapping(bytes32 => bool) public usedAttestations;
     mapping(bytes32 => uint64) public lastAttestationSeq;
 
+    event PayoutRecipientSet(bytes32 indexed providerEnsNode, address indexed payoutRecipient);
     event EscrowDeposited(bytes32 indexed providerEnsNode, address indexed recipient, uint256 amountWei);
     event SettlementQueued(bytes32 indexed providerEnsNode, uint256 amountWei, uint64 releaseAfter);
     event SettlementReleased(bytes32 indexed providerEnsNode, address indexed recipient, uint256 amountWei, bytes32 scorecardSha256);
@@ -82,15 +83,20 @@ contract AssayEscrowGuard {
         );
     }
 
+    function setPayoutRecipient(bytes32 providerEnsNode, address payoutRecipient) external onlyGovernance {
+        require(providerEnsNode != bytes32(0) && payoutRecipient != address(0), "Invalid params");
+        ProviderEscrow storage e = escrows[providerEnsNode];
+        require(e.depositedWei == 0, "Escrow already funded");
+        e.payoutRecipient = payoutRecipient;
+        emit PayoutRecipientSet(providerEnsNode, payoutRecipient);
+    }
+
     function depositEscrow(bytes32 providerEnsNode, address payoutRecipient) external payable {
         require(providerEnsNode != bytes32(0) && payoutRecipient != address(0), "Invalid params");
         require(msg.value > 0, "Zero deposit");
         ProviderEscrow storage e = escrows[providerEnsNode];
-        if (e.payoutRecipient == address(0)) {
-            e.payoutRecipient = payoutRecipient;
-        } else {
-            require(e.payoutRecipient == payoutRecipient, "Recipient locked");
-        }
+        require(e.payoutRecipient != address(0), "Recipient not set");
+        require(e.payoutRecipient == payoutRecipient, "Recipient mismatch");
         depositorBalances[providerEnsNode][msg.sender] += msg.value;
         e.depositedWei += msg.value;
         emit EscrowDeposited(providerEnsNode, payoutRecipient, msg.value);

@@ -16,6 +16,7 @@ import { ASSAY_ARENA_ABI } from "./abi.js";
 
 export {
   ASSAY_ARENA_ABI,
+  canonicalizeJson,
   computeArenaTargetCommitment,
   encodeClaimRewardsCalldata,
   encodeOpenRoundCalldata,

@@ -34,6 +34,10 @@ contract AssayEscrowGuardTest {
         auditor = vm.addr(AUDITOR_PK);
         registry = new AssayAgentRegistry();
         guard = new AssayEscrowGuard(governance, auditor, uint64(7 days));
+        vm.prank(governance);
+        guard.setPayoutRecipient(HONEST_NODE, honestHost);
+        vm.prank(governance);
+        guard.setPayoutRecipient(CHEATER_NODE, cheaterHost);
         vm.deal(buyerTreasury, 10 ether);
     }
 
@@ -259,8 +263,19 @@ contract AssayEscrowGuardTest {
         address attacker = address(0x6666);
         vm.deal(attacker, 1 ether);
         vm.prank(attacker);
-        vm.expectRevert(bytes("Recipient locked"));
+        vm.expectRevert(bytes("Recipient mismatch"));
         guard.depositEscrow{value: 1}(HONEST_NODE, attacker);
+
+        // Governance cannot overwrite recipient after escrow is funded
+        vm.prank(governance);
+        vm.expectRevert(bytes("Escrow already funded"));
+        guard.setPayoutRecipient(HONEST_NODE, attacker);
+
+        // Unregistered node cannot be front-run with 1-wei deposit before governance sets recipient (L2-B)
+        bytes32 unsetNode = keccak256("unset-node.providers.assay.eth");
+        vm.prank(attacker);
+        vm.expectRevert(bytes("Recipient not set"));
+        guard.depositEscrow{value: 1}(unsetNode, attacker);
 
         (address lockedRecipient, uint256 depWei, , , , , , ) = guard.escrows(HONEST_NODE);
         require(lockedRecipient == honestHost && depWei == 5 ether, "Recipient must remain honestHost");
