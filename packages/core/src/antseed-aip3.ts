@@ -104,6 +104,7 @@ export interface Aip3VerifierContext {
   referenceMode?: "auto" | "differential" | "prefill";
   referenceCache?: ReferenceDifferentialCache;
   calibrateReference?: boolean;
+  probes?: readonly LiveProbePrompt[];
   concurrency?: number;
   maxRetries?: number;
   signingPrivateKeyPem?: string;
@@ -1129,11 +1130,13 @@ export async function probeOpenAiCompatibleEndpoint(
   const timeoutMs = ctx.timeoutMs ?? 30_000;
   const concurrency = ctx.concurrency ?? 1;
   const maxRetries = ctx.maxRetries ?? 2;
+  const activeProbes =
+    ctx.probes && ctx.probes.length > 0 ? ctx.probes : DEFAULT_LIVE_PROBES;
 
   let rejectedParamHint: "seed" | "logprobs" | undefined;
   let disableOptionalParams = false;
   const targetOutcomes = await runWithConcurrency(
-    DEFAULT_LIVE_PROBES,
+    activeProbes,
     concurrency,
     async (probe) => {
       const outcome = await fetchChatProbe(sellerUrl, ctx.modelId, probe, {
@@ -1216,7 +1219,7 @@ export async function probeOpenAiCompatibleEndpoint(
     const cachedById = new Map(
       ctx.referenceCache.probes.map((p) => [p.sampleId, p]),
     );
-    const matchedCached = DEFAULT_LIVE_PROBES.map((probe) => {
+    const matchedCached = activeProbes.map((probe) => {
       const entry = cachedById.get(probe.id);
       if (!entry) {
         throw new Error(`Reference cache is missing probe '${probe.id}'`);
@@ -1235,27 +1238,47 @@ export async function probeOpenAiCompatibleEndpoint(
       reasoningParity = "PARTIAL_MISMATCH";
     }
 
-    referenceSelfAgreement = ctx.referenceCache.referenceSelfAgreement;
-    const defaultThresholds = calibrateDifferentialThresholds(referenceSelfAgreement);
-    const rawConsistent =
-      ctx.referenceCache.calibratedConsistentThreshold ??
-      defaultThresholds.consistentThreshold;
-    const rawSwap =
-      ctx.referenceCache.calibratedSwapThreshold ?? defaultThresholds.swapThreshold;
-    calibratedConsistentThreshold = Number(
-      Math.min(0.92, Math.max(0.6, rawConsistent)).toFixed(4),
-    );
-    calibratedSwapThreshold = Number(
-      Math.min(0.6, Math.max(0.35, rawSwap)).toFixed(4),
-    );
-
-    const differentialIndices = DEFAULT_LIVE_PROBES.map((p, idx) =>
+    const differentialIndices = activeProbes.map((p, idx) =>
       p.includeInDifferential !== false ? idx : -1,
     ).filter((idx) => idx >= 0);
     const activeIndices =
       differentialIndices.length > 0
         ? differentialIndices
-        : DEFAULT_LIVE_PROBES.map((_, idx) => idx);
+        : activeProbes.map((_, idx) => idx);
+
+    const allHavePass2 = matchedCached.every(
+      (p) => typeof p.pass2Response === "string",
+    );
+    if (allHavePass2) {
+      const selfScores = activeIndices.map((idx) =>
+        computeTextAgreement(
+          matchedCached[idx].response,
+          matchedCached[idx].pass2Response!,
+        ),
+      );
+      referenceSelfAgreement = Number(
+        (
+          selfScores.reduce((sum, score) => sum + score, 0) /
+          selfScores.length
+        ).toFixed(6),
+      );
+    } else if (
+      typeof ctx.referenceCache.referenceSelfAgreement === "number" &&
+      Number.isFinite(ctx.referenceCache.referenceSelfAgreement) &&
+      ctx.referenceCache.referenceSelfAgreement >= 0 &&
+      ctx.referenceCache.referenceSelfAgreement <= 1
+    ) {
+      referenceSelfAgreement = ctx.referenceCache.referenceSelfAgreement;
+    } else {
+      throw new Error(
+        "Reference cache must include pass2Response on probes or finite referenceSelfAgreement in [0, 1]",
+      );
+    }
+
+    // Recompute thresholds from measured referenceSelfAgreement rather than trusting cached threshold values.
+    const defaultThresholds = calibrateDifferentialThresholds(referenceSelfAgreement);
+    calibratedConsistentThreshold = defaultThresholds.consistentThreshold;
+    calibratedSwapThreshold = defaultThresholds.swapThreshold;
 
     const agreements = targetOutcomes.map((targetOut, idx) => {
       const refEntry = matchedCached[idx];
@@ -1389,7 +1412,7 @@ export async function probeOpenAiCompatibleEndpoint(
       verificationMode = "REFERENCE_DIFFERENTIAL";
       const refChatUrl = normalizeChatCompletionsUrl(refEndpoint);
       const refOutcomes = await runWithConcurrency(
-        DEFAULT_LIVE_PROBES,
+        activeProbes,
         concurrency,
         (probe) =>
           fetchChatProbe(refChatUrl, refModelId, probe, {
@@ -1415,19 +1438,19 @@ export async function probeOpenAiCompatibleEndpoint(
         reasoningParity = "PARTIAL_MISMATCH";
       }
 
-      const differentialIndices = DEFAULT_LIVE_PROBES.map((p, idx) =>
+      const differentialIndices = activeProbes.map((p, idx) =>
         p.includeInDifferential !== false ? idx : -1,
       ).filter((idx) => idx >= 0);
       const activeIndices =
         differentialIndices.length > 0
           ? differentialIndices
-          : DEFAULT_LIVE_PROBES.map((_, idx) => idx);
+          : activeProbes.map((_, idx) => idx);
 
       const calibrate = ctx.calibrateReference !== false;
       let refOutcomes2: EndpointProbeOutcome[] | undefined;
       if (calibrate) {
         refOutcomes2 = await runWithConcurrency(
-          DEFAULT_LIVE_PROBES,
+          activeProbes,
           concurrency,
           (probe) =>
             fetchChatProbe(refChatUrl, refModelId, probe, {
@@ -1595,7 +1618,7 @@ export async function probeOpenAiCompatibleEndpoint(
     reasoningParity,
     targetReasoningTraces,
     referenceReasoningTraces,
-    probeCount: DEFAULT_LIVE_PROBES.length,
+    probeCount: activeProbes.length,
     referenceAgreementRate,
     referenceSelfAgreement,
     calibratedConsistentThreshold,

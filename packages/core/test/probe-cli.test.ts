@@ -349,15 +349,66 @@ describe("Assay standalone CLI", () => {
         expect(verifyForgedJson.verified).toBe(false);
         expect(verifyForgedJson.eip712Valid).toBe(false);
 
-        // Wrong expected signer fails even on valid scorecard
+        // Wrong expected signer fails even on valid scorecard (with explicit EIP-712 domain flags)
         const wrongSigner = await runCli([
           "verify",
           outPath,
           "--expected-signer",
           "0x000000000000000000000000000000000000dead",
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
           "--json",
         ]);
         expect(wrongSigner.code).toBe(2);
+
+        // P0-1 regression: --expected-signer WITHOUT --eip712-chain-id / --eip712-contract MUST fail even when eip712Domain is embedded in file
+        const missingVerifyDomain = await runCli([
+          "verify",
+          outPath,
+          "--expected-signer",
+          honestJson.eip712Signer!,
+          "--json",
+        ]);
+        expect(missingVerifyDomain.code).toBe(2);
+        const missingVerifyDomainJson = JSON.parse(missingVerifyDomain.stdout) as {
+          verified: boolean;
+          eip712Valid?: boolean;
+        };
+        expect(missingVerifyDomainJson.verified).toBe(false);
+        expect(missingVerifyDomainJson.eip712Valid).toBe(false);
+
+        // P0-1 regression: attacker-signed Ed25519 scorecard with eip712Signature: "0xdead" and NO eip712Signer/eip712Attestation MUST fail --expected-signer
+        const partialForgedPath = join(workDir, "forged-partial-eip712.json");
+        const partialForged = {
+          scorecard: forged.scorecard,
+          scorecardSha256: forged.scorecardSha256,
+          ed25519Signature: forged.ed25519Signature,
+          ed25519PublicKeyPem: forged.ed25519PublicKeyPem,
+          eip712Signature: "0xdead",
+        };
+        writeFileSync(partialForgedPath, JSON.stringify(partialForged), "utf8");
+        const verifyPartialForged = await runCli([
+          "verify",
+          partialForgedPath,
+          "--expected-ens",
+          "evil-forged.providers.assay.eth",
+          "--expected-signer",
+          honestJson.eip712Signer!,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
+          "--json",
+        ]);
+        expect(verifyPartialForged.code).toBe(2);
+        const verifyPartialJson = JSON.parse(verifyPartialForged.stdout) as {
+          verified: boolean;
+          eip712Valid?: boolean;
+        };
+        expect(verifyPartialJson.verified).toBe(false);
+        expect(verifyPartialJson.eip712Valid).toBe(false);
 
         // Swapped seller (--fail-on-diff -> exit 2)
         const swap = await runCli([
@@ -388,7 +439,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   it("caches reference calibration across runs and batches --targets with zero duplicate reference calls", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-batch-"));
@@ -496,5 +547,48 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
+
+  it("supports custom rotating probe pools via --probes-file, --sample-probes, and --probe-seed", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "assay-cli-probes-"));
+    try {
+      const probesPath = join(workDir, "custom-probes.json");
+      writeFileSync(
+        probesPath,
+        JSON.stringify([
+          { id: "p-gcd", prompt: "Compute gcd(84, 30).", expectedSubstrings: ["6"] },
+          { id: "p-shift", prompt: "Compute 13 << 2.", expectedSubstrings: ["52"] },
+          { id: "p-raft", prompt: "Explain Raft leader election quorum.", expectedSubstrings: ["quorum"] },
+        ]),
+        "utf8",
+      );
+
+      await withTestServers(async ({ baseUrl }) => {
+        const res = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--probes-file",
+          probesPath,
+          "--sample-probes",
+          "2",
+          "--probe-seed",
+          "42",
+          "--json",
+        ]);
+        expect(res.code).toBe(0);
+        const parsed = JSON.parse(res.stdout) as {
+          verdict: string;
+          diagnostics: { probeSummaries: Array<{ sampleId: string }> };
+        };
+        expect(parsed.verdict).toBe("SAME");
+        expect(parsed.diagnostics.probeSummaries).toHaveLength(2);
+      });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

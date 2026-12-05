@@ -941,6 +941,32 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
             expect(clampedRun.diagnostics.calibratedConsistentThreshold).toBeGreaterThanOrEqual(0.6);
             expect(clampedRun.diagnostics.calibratedSwapThreshold).toBeGreaterThanOrEqual(0.35);
 
+            // Tampered cache with no pass2Response and missing/low referenceSelfAgreement cannot bypass floor
+            const strippedCache = {
+              ...firstRun.referenceCache!,
+              probes: firstRun.referenceCache!.probes.map(({ pass2Response: _drop, ...rest }) => rest),
+              referenceSelfAgreement: undefined,
+            };
+            await expect(
+              verifier.runAudit({
+                modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+                sellerEndpoint: targetUrl,
+                referenceCache: strippedCache,
+              }),
+            ).rejects.toThrow(/must include pass2Response/);
+
+            const lowSelfCache = {
+              ...firstRun.referenceCache!,
+              probes: firstRun.referenceCache!.probes.map(({ pass2Response: _drop, ...rest }) => rest),
+              referenceSelfAgreement: 0.4,
+            };
+            const lowSelfRun = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+              sellerEndpoint: targetUrl,
+              referenceCache: lowSelfCache,
+            });
+            expect(lowSelfRun.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
+
             await expect(
               verifier.runAudit({
                 modelId: "other/wrong-model",

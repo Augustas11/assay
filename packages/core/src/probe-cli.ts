@@ -3,7 +3,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   createAssayAip3Verifier,
+  DEFAULT_LIVE_PROBES,
   type Aip3AuditResult,
+  type LiveProbePrompt,
   type ReferenceDifferentialCache,
 } from "./antseed-aip3.js";
 import {
@@ -44,6 +46,9 @@ interface ProbeCliArgs {
   calibrateReference: boolean;
   saveReferencePath?: string;
   referenceCachePath?: string;
+  probesFile?: string;
+  sampleProbes?: number;
+  probeSeed?: number;
   outPath?: string;
   signingKey?: string;
   eip712Key?: `0x${string}`;
@@ -303,6 +308,32 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
         i = res.nextIndex;
         break;
       }
+      case "--probes-file": {
+        const res = consumeValue(tokens, i, "--probes-file");
+        args.probesFile = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--sample-probes": {
+        const res = consumeValue(tokens, i, "--sample-probes");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          throw new CliArgError(`Invalid --sample-probes '${res.value}'; expected positive integer`);
+        }
+        args.sampleProbes = parsed;
+        i = res.nextIndex;
+        break;
+      }
+      case "--probe-seed": {
+        const res = consumeValue(tokens, i, "--probe-seed");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed)) {
+          throw new CliArgError(`Invalid --probe-seed '${res.value}'; expected integer`);
+        }
+        args.probeSeed = parsed;
+        i = res.nextIndex;
+        break;
+      }
       case "--out":
       case "-o": {
         const res = consumeValue(tokens, i, flag);
@@ -512,6 +543,9 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --no-calibrate                Skip second reference pass in differential mode (use static 80%/45% cutoffs)",
       "  --save-reference <path>       Save differential reference responses & calibration to JSON cache file",
       "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
+      "  --probes-file <path>          Custom/private JSON probe pool overriding the public default bank",
+      "  --sample-probes <n>           Sample n probes from the active probe pool (rotates probe subset)",
+      "  --probe-seed <int>            Optional PRNG seed for reproducible probe shuffling/sampling",
       "  --signing-key <path-or-pem>   Persistent Ed25519 PKCS#8 private key for repeatable auditor identity",
       "  --eip712-key <0x-hex>         Optional EVM private key to sign AssayEscrowGuard EIP-712 attestation",
       "  --eip712-chain-id <n>         Required with --eip712-key: EVM chain ID for EIP-712 domain",
@@ -631,6 +665,93 @@ function loadReferenceCache(filePath: string): ReferenceDifferentialCache {
     throw new CliArgError(`Invalid ReferenceDifferentialCache structure in '${filePath}'`);
   }
   return parsed as ReferenceDifferentialCache;
+}
+
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t += 0x6d2b79f5;
+    let x = Math.imul(t ^ (t >>> 15), 1 | t);
+    x ^= x + Math.imul(x ^ (x >>> 7), 61 | x);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function loadAndSelectProbes(
+  probesFile?: string,
+  sampleProbes?: number,
+  probeSeed?: number,
+): LiveProbePrompt[] | undefined {
+  let pool: LiveProbePrompt[];
+  if (probesFile) {
+    let raw: string;
+    try {
+      raw = readFileSync(probesFile, "utf8");
+    } catch (err) {
+      throw new CliArgError(
+        `Unable to read --probes-file '${probesFile}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new CliArgError(`Invalid JSON in --probes-file '${probesFile}'`);
+    }
+    const items = Array.isArray(parsed)
+      ? parsed
+      : (parsed as { probes?: unknown[] } | null)?.probes;
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new CliArgError(`No probes found in --probes-file '${probesFile}'`);
+    }
+    const seenIds = new Set<string>();
+    pool = items.map((entry, idx) => {
+      const obj = entry as Partial<LiveProbePrompt>;
+      if (
+        !obj ||
+        typeof obj.id !== "string" ||
+        !obj.id.trim() ||
+        typeof obj.prompt !== "string" ||
+        !obj.prompt.trim()
+      ) {
+        throw new CliArgError(
+          `Probe at index ${idx} in '${probesFile}' must have non-empty string id and prompt`,
+        );
+      }
+      const id = obj.id.trim();
+      if (seenIds.has(id)) {
+        throw new CliArgError(`Duplicate probe id '${id}' in '${probesFile}'`);
+      }
+      seenIds.add(id);
+      const expectedSubstrings = Array.isArray(obj.expectedSubstrings)
+        ? obj.expectedSubstrings.filter((s): s is string => typeof s === "string")
+        : [];
+      return {
+        id,
+        prompt: obj.prompt,
+        expectedSubstrings,
+        ...(obj.includeInDifferential === false ? { includeInDifferential: false } : {}),
+      };
+    });
+  } else {
+    if (sampleProbes === undefined && probeSeed === undefined) {
+      return undefined;
+    }
+    pool = [...DEFAULT_LIVE_PROBES];
+  }
+
+  if (sampleProbes !== undefined || probeSeed !== undefined) {
+    const rng = mulberry32(probeSeed ?? Date.now());
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    if (sampleProbes !== undefined && sampleProbes < pool.length) {
+      pool = pool.slice(0, sampleProbes);
+    }
+  }
+
+  return pool;
 }
 
 function printHumanAudit(url: string, model: string, result: Aip3AuditResult, refUrl?: string): void {
@@ -789,73 +910,97 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     claims.reasons.push("Embedded Ed25519 public key does not match pinned --expected-pubkey");
   }
 
+  const hasAnyEip712Field = Boolean(
+    parsed.eip712Attestation || parsed.eip712Signature || parsed.eip712Signer,
+  );
   let eip712Valid: boolean | null = null;
-  if (args.expectedSigner && !parsed.eip712Signature) {
+  if (args.expectedSigner && (!parsed.eip712Attestation || !parsed.eip712Signature)) {
     eip712Valid = false;
-    claims.reasons.push("Expected EIP-712 signer specified, but scorecard has no EIP-712 signature");
-  } else if (
-    parsed.eip712Attestation &&
-    parsed.eip712Signature &&
-    parsed.eip712Signer
-  ) {
-    const rawAtt = parsed.eip712Attestation as AssayEip712Attestation & {
-      hcsSeq: bigint | string | number;
-      windowEnd: bigint | string | number;
-    };
-    const expectedAttestation = buildEip712Attestation(scorecard, recomputedSha256);
-    const attFieldsMatch =
-      rawAtt.providerEnsNode?.toLowerCase() === expectedAttestation.providerEnsNode.toLowerCase() &&
-      rawAtt.modelIdHash?.toLowerCase() === expectedAttestation.modelIdHash.toLowerCase() &&
-      rawAtt.artifactSha256?.toLowerCase() === expectedAttestation.artifactSha256.toLowerCase() &&
-      Number(rawAtt.top1RateBps) === expectedAttestation.top1RateBps &&
-      Number(rawAtt.meanLogprobScaled) === expectedAttestation.meanLogprobScaled &&
-      Number(rawAtt.verdict) === expectedAttestation.verdict &&
-      rawAtt.hcsTopicId === expectedAttestation.hcsTopicId &&
-      BigInt(rawAtt.hcsSeq) === expectedAttestation.hcsSeq &&
-      rawAtt.scorecardSha256?.toLowerCase() === expectedAttestation.scorecardSha256.toLowerCase() &&
-      BigInt(rawAtt.windowEnd) === expectedAttestation.windowEnd;
-
-    const signerMatch =
-      !args.expectedSigner ||
-      parsed.eip712Signer.toLowerCase() === args.expectedSigner.toLowerCase();
-
-    const effectiveChainId = args.eip712ChainId ?? parsed.eip712Domain?.chainId;
-    const effectiveContract = args.eip712Contract ?? parsed.eip712Domain?.verifyingContract;
-    const domainConflict =
-      (args.eip712ChainId !== undefined &&
-        parsed.eip712Domain?.chainId !== undefined &&
-        args.eip712ChainId !== parsed.eip712Domain.chainId) ||
-      (args.eip712Contract !== undefined &&
-        parsed.eip712Domain?.verifyingContract !== undefined &&
-        args.eip712Contract.toLowerCase() !==
-          parsed.eip712Domain.verifyingContract.toLowerCase());
-
-    if (domainConflict) {
-      eip712Valid = false;
-      claims.reasons.push("EIP-712 domain flags conflict with embedded scorecard eip712Domain");
-    } else if (!effectiveChainId || !effectiveContract) {
+    claims.reasons.push(
+      "Expected EIP-712 signer specified, but scorecard is missing eip712Attestation or eip712Signature",
+    );
+  } else if (args.expectedSigner && (!args.eip712ChainId || !args.eip712Contract)) {
+    eip712Valid = false;
+    claims.reasons.push(
+      "Expected EIP-712 signer specified without --eip712-chain-id and --eip712-contract",
+    );
+  } else if (hasAnyEip712Field) {
+    if (
+      !parsed.eip712Attestation ||
+      !parsed.eip712Signature ||
+      (!args.expectedSigner && !parsed.eip712Signer)
+    ) {
       eip712Valid = false;
       claims.reasons.push(
-        "EIP-712 signature present without domain (--eip712-chain-id and --eip712-contract required)",
+        "Incomplete EIP-712 attestation fields in scorecard (eip712Attestation, eip712Signature, and signer required)",
       );
     } else {
-      const sigOk = await verifyScorecardEip712(
-        expectedAttestation,
-        parsed.eip712Signature,
-        parsed.eip712Signer,
-        effectiveChainId,
-        effectiveContract,
-      );
+      const rawAtt = parsed.eip712Attestation as AssayEip712Attestation & {
+        hcsSeq: bigint | string | number;
+        windowEnd: bigint | string | number;
+      };
+      const expectedAttestation = buildEip712Attestation(scorecard, recomputedSha256);
+      const attFieldsMatch =
+        rawAtt.providerEnsNode?.toLowerCase() === expectedAttestation.providerEnsNode.toLowerCase() &&
+        rawAtt.modelIdHash?.toLowerCase() === expectedAttestation.modelIdHash.toLowerCase() &&
+        rawAtt.artifactSha256?.toLowerCase() === expectedAttestation.artifactSha256.toLowerCase() &&
+        Number(rawAtt.top1RateBps) === expectedAttestation.top1RateBps &&
+        Number(rawAtt.meanLogprobScaled) === expectedAttestation.meanLogprobScaled &&
+        Number(rawAtt.verdict) === expectedAttestation.verdict &&
+        rawAtt.hcsTopicId === expectedAttestation.hcsTopicId &&
+        BigInt(rawAtt.hcsSeq) === expectedAttestation.hcsSeq &&
+        rawAtt.scorecardSha256?.toLowerCase() === expectedAttestation.scorecardSha256.toLowerCase() &&
+        BigInt(rawAtt.windowEnd) === expectedAttestation.windowEnd;
 
-      eip712Valid = attFieldsMatch && signerMatch && sigOk;
-      if (!attFieldsMatch) {
-        claims.reasons.push("EIP-712 attestation fields diverge from scorecard contents");
-      } else if (!signerMatch) {
+      const signerMatch =
+        !args.expectedSigner ||
+        !parsed.eip712Signer ||
+        parsed.eip712Signer.toLowerCase() === args.expectedSigner.toLowerCase();
+
+      // When --expected-signer pins trust, require explicit --eip712-chain-id and --eip712-contract CLI flags (no fallback to untrusted file metadata).
+      const effectiveChainId = args.expectedSigner
+        ? args.eip712ChainId
+        : (args.eip712ChainId ?? parsed.eip712Domain?.chainId);
+      const effectiveContract = args.expectedSigner
+        ? args.eip712Contract
+        : (args.eip712Contract ?? parsed.eip712Domain?.verifyingContract);
+      const domainConflict =
+        (args.eip712ChainId !== undefined &&
+          parsed.eip712Domain?.chainId !== undefined &&
+          args.eip712ChainId !== parsed.eip712Domain.chainId) ||
+        (args.eip712Contract !== undefined &&
+          parsed.eip712Domain?.verifyingContract !== undefined &&
+          args.eip712Contract.toLowerCase() !==
+            parsed.eip712Domain.verifyingContract.toLowerCase());
+
+      if (domainConflict) {
+        eip712Valid = false;
+        claims.reasons.push("EIP-712 domain flags conflict with embedded scorecard eip712Domain");
+      } else if (!effectiveChainId || !effectiveContract) {
+        eip712Valid = false;
         claims.reasons.push(
-          `EIP-712 signer mismatch (found ${parsed.eip712Signer}, expected ${args.expectedSigner})`,
+          "EIP-712 signature present without domain (--eip712-chain-id and --eip712-contract required)",
         );
-      } else if (!sigOk) {
-        claims.reasons.push("EIP-712 attestation signature invalid");
+      } else {
+        const recoveryTarget = (args.expectedSigner ?? parsed.eip712Signer) as `0x${string}`;
+        const sigOk = await verifyScorecardEip712(
+          expectedAttestation,
+          parsed.eip712Signature,
+          recoveryTarget,
+          effectiveChainId,
+          effectiveContract,
+        );
+
+        eip712Valid = attFieldsMatch && signerMatch && sigOk;
+        if (!attFieldsMatch) {
+          claims.reasons.push("EIP-712 attestation fields diverge from scorecard contents");
+        } else if (!signerMatch) {
+          claims.reasons.push(
+            `EIP-712 signer mismatch (found ${parsed.eip712Signer}, expected ${args.expectedSigner})`,
+          );
+        } else if (!sigOk) {
+          claims.reasons.push("EIP-712 attestation signature invalid");
+        }
       }
     }
   }
@@ -867,6 +1012,12 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     );
   }
 
+  const ed25519PinnedOk =
+    !pinnedPubkey ||
+    (Boolean(claims["audit.signature"]) &&
+      (!embeddedPubkey || pinnedPubkey.trim() === embeddedPubkey.trim()));
+  const eip712PinnedOk = !args.expectedSigner || eip712Valid === true;
+
   const verified =
     trustPinned &&
     shaMatch &&
@@ -875,7 +1026,8 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     claims["audit.fresh"] &&
     (args.allowDiff || claims["audit.consistent"]) &&
     (eip712Valid === null || eip712Valid) &&
-    !(pinnedPubkey && embeddedPubkey && pinnedPubkey.trim() !== embeddedPubkey.trim());
+    ed25519PinnedOk &&
+    eip712PinnedOk;
 
   if (args.json) {
     console.log(
@@ -980,12 +1132,14 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
 
   let signingPrivateKeyPem: string | undefined;
   let loadedCache: ReferenceDifferentialCache | undefined;
+  let customProbes: LiveProbePrompt[] | undefined;
   let targets: BatchTargetEntry[] | null = null;
   try {
     signingPrivateKeyPem = resolveSigningKeyPem(args.signingKey);
     if (args.referenceCachePath) {
       loadedCache = loadReferenceCache(args.referenceCachePath);
     }
+    customProbes = loadAndSelectProbes(args.probesFile, args.sampleProbes, args.probeSeed);
     if (args.targetsFile) {
       targets = loadBatchTargets(args.targetsFile);
     }
@@ -1022,6 +1176,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             referenceMode: args.referenceMode,
             referenceCache: activeCache,
             calibrateReference: args.calibrateReference,
+            probes: customProbes,
             concurrency: args.concurrency,
             timeoutMs: args.timeoutMs,
             signingPrivateKeyPem,
@@ -1106,6 +1261,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       referenceMode: args.referenceMode,
       referenceCache: loadedCache,
       calibrateReference: args.calibrateReference,
+      probes: customProbes,
       concurrency: args.concurrency,
       timeoutMs: args.timeoutMs,
       signingPrivateKeyPem,
