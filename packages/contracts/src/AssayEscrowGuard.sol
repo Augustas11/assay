@@ -41,11 +41,13 @@ contract AssayEscrowGuard {
     }
 
     address public governance; // Bloxchain AccountBlox smart account
+    address public pendingGovernance;
     address public auditorSigner;
     uint64 public maxFreshness;
     bytes32 public immutable DOMAIN_SEPARATOR;
 
     mapping(bytes32 => ProviderEscrow) public escrows;
+    mapping(bytes32 => mapping(address => uint256)) public depositorBalances;
 
     event EscrowDeposited(bytes32 indexed providerEnsNode, address indexed recipient, uint256 amountWei);
     event SettlementQueued(bytes32 indexed providerEnsNode, uint256 amountWei, uint64 releaseAfter);
@@ -53,6 +55,9 @@ contract AssayEscrowGuard {
     event SettlementCancelled(bytes32 indexed providerEnsNode, uint256 amountWei);
     event ProviderFrozen(bytes32 indexed providerEnsNode, uint8 verdict, bytes32 scorecardSha256, string hcsTopicId, uint64 hcsSeq);
     event DisputeResolved(bytes32 indexed providerEnsNode, address indexed slashRecipient, uint256 refundedWei);
+    event GovernanceTransferInitiated(address indexed currentGovernance, address indexed pendingGovernance);
+    event GovernanceTransferred(address indexed previousGovernance, address indexed newGovernance);
+    event AuditorSignerUpdated(address indexed previousSigner, address indexed newSigner);
 
     modifier onlyGovernance() {
         require(msg.sender == governance, "Only Bloxchain governance");
@@ -79,9 +84,35 @@ contract AssayEscrowGuard {
         require(providerEnsNode != bytes32(0) && payoutRecipient != address(0), "Invalid params");
         require(msg.value > 0, "Zero deposit");
         ProviderEscrow storage e = escrows[providerEnsNode];
-        e.payoutRecipient = payoutRecipient;
+        if (e.payoutRecipient == address(0)) {
+            e.payoutRecipient = payoutRecipient;
+        } else {
+            require(e.payoutRecipient == payoutRecipient, "Recipient locked");
+        }
+        depositorBalances[providerEnsNode][msg.sender] += msg.value;
         e.depositedWei += msg.value;
         emit EscrowDeposited(providerEnsNode, payoutRecipient, msg.value);
+    }
+
+    function transferGovernance(address newGov) external onlyGovernance {
+        require(newGov != address(0), "Zero governance");
+        pendingGovernance = newGov;
+        emit GovernanceTransferInitiated(governance, newGov);
+    }
+
+    function acceptGovernance() external {
+        require(msg.sender == pendingGovernance, "Not pending governance");
+        address prev = governance;
+        governance = pendingGovernance;
+        pendingGovernance = address(0);
+        emit GovernanceTransferred(prev, governance);
+    }
+
+    function updateAuditorSigner(address newSigner) external onlyGovernance {
+        require(newSigner != address(0), "Zero signer");
+        address prev = auditorSigner;
+        auditorSigner = newSigner;
+        emit AuditorSignerUpdated(prev, newSigner);
     }
 
     function queueBatchSettlement(bytes32 providerEnsNode, uint256 amountWei, uint64 timelockSec) external onlyGovernance {
@@ -157,6 +188,7 @@ contract AssayEscrowGuard {
     }
 
     function resolveDisputeRefund(bytes32 providerEnsNode, address refundRecipient) external onlyGovernance {
+        require(refundRecipient != address(0), "Zero refund recipient");
         ProviderEscrow storage e = escrows[providerEnsNode];
         require(e.disputeOpen, "No open dispute");
         uint256 bal = e.depositedWei;

@@ -244,4 +244,54 @@ contract AssayEscrowGuardTest {
         vm.expectRevert(bytes("No queued settlement"));
         guard.releaseBatchSettlement(att, sig);
     }
+
+    function test_EscrowPayoutRecipientIsLockedAgainstHijack() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 5 ether}(HONEST_NODE, honestHost);
+
+        address attacker = address(0x6666);
+        vm.deal(attacker, 1 ether);
+        vm.prank(attacker);
+        vm.expectRevert(bytes("Recipient locked"));
+        guard.depositEscrow{value: 1}(HONEST_NODE, attacker);
+
+        (address lockedRecipient, uint256 depWei, , , , , , ) = guard.escrows(HONEST_NODE);
+        require(lockedRecipient == honestHost && depWei == 5 ether, "Recipient must remain honestHost");
+        require(guard.depositorBalances(HONEST_NODE, buyerTreasury) == 5 ether, "Depositor balance tracked");
+    }
+
+    function test_ZeroRefundRecipientRevertsAndGovernanceRotationWorks() public {
+        vm.prank(buyerTreasury);
+        guard.depositEscrow{value: 1 ether}(CHEATER_NODE, cheaterHost);
+
+        AssayEscrowGuard.AssayAttestation memory swapAtt = AssayEscrowGuard.AssayAttestation({
+            providerEnsNode: CHEATER_NODE,
+            modelIdHash: keccak256("Qwen/Qwen2.5-1.5B-Instruct"),
+            artifactSha256: bytes32(uint256(0x1111)),
+            top1RateBps: 1200,
+            meanLogprobScaled: -14500,
+            verdict: 3,
+            hcsTopicId: "0.0.5004021",
+            hcsSeq: 7,
+            scorecardSha256: keccak256("scorecard-zero-refund"),
+            windowEnd: uint64(block.timestamp)
+        });
+        guard.freezeAndOpenDispute(swapAtt, _sign(swapAtt));
+
+        vm.prank(governance);
+        vm.expectRevert(bytes("Zero refund recipient"));
+        guard.resolveDisputeRefund(CHEATER_NODE, address(0));
+
+        address newGov = address(0x9999);
+        address newSigner = address(0x7777);
+        vm.prank(governance);
+        guard.transferGovernance(newGov);
+        vm.prank(newGov);
+        guard.acceptGovernance();
+        require(guard.governance() == newGov, "Governance should rotate");
+
+        vm.prank(newGov);
+        guard.updateAuditorSigner(newSigner);
+        require(guard.auditorSigner() == newSigner, "Signer should rotate");
+    }
 }
