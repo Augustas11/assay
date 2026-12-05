@@ -27,4 +27,15 @@ describe("@assay/ens-fleet", () => {
     expect(setTextCalldatas).toHaveLength(3);
     expect(setTextCalldatas[0]).toMatch(/^0x/);
   });
+
+  it("publishes MODEL_SWAP ENSv2 text records and calldatas for bait-small", async () => {
+    const fleet = createInitialEnsFleet();
+    const { envelopes } = await generateSignedDemoEnvelopes();
+    const swapNode = fleet["bait-small.providers.assay.eth"];
+    const { updated, setTextCalldatas } = applyScorecardToEnsNode(swapNode, envelopes[2]);
+
+    expect(updated.textRecords["assay.latest.verdict"]).toBe("MODEL_SWAP");
+    expect(updated.textRecords["assay.latest.scorecard_sha256"]).toBe(envelopes[2].scorecardSha256);
+    expect(setTextCalldatas).toHaveLength(3);
+  });
 });

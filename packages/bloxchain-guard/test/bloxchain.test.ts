@@ -31,4 +31,22 @@ describe("@assay/bloxchain-guard", () => {
     expect(cheatAfter.queuedSettlementEth).toBe("0.00");
     expect(cheatAfter.lastActionNote).toContain("QUANT_DRIFT");
   });
+
+  it("freezes bait-small settlement on MODEL_SWAP and populates AccountBlox role policy", async () => {
+    const policy = getAssayBloxchainPolicy();
+    expect(policy.roles.AUDITOR_WATCHDOG).toContain("freezeAndOpenDispute");
+    expect(policy.guardControllerAllowlist).toHaveLength(1);
+
+    const { envelopes } = await generateSignedDemoEnvelopes();
+    const escrows = createInitialEscrowStates();
+    const swapAfter = evaluateWatchdogAction(
+      escrows["bait-small.providers.assay.eth"],
+      envelopes[2],
+    );
+
+    expect(swapAfter.status).toBe("FROZEN_DISPUTE");
+    expect(swapAfter.queuedSettlementEth).toBe("0.00");
+    expect(swapAfter.lastActionNote).toContain("MODEL_SWAP");
+    expect(swapAfter.lastCalldataPreview).toMatch(/^0x/);
+  });
 });
