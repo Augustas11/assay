@@ -65,3 +65,20 @@ Probe any live AntSeed or OpenAI-compatible endpoint directly from the console (
 | **Hedera** (`AI Agents That Pay: x402` · `Most Profitable Agent`) | [`packages/hedera-agent`](packages/hedera-agent) | Two-sided `@x402/hedera` HBAR/HTS loop via Blocky402 (`-0.05` probe / `+0.02` resale) + immutable HCS Scorecard, Arena, and P&L topics |
 | **ENS** (`Best Integration of AI Agents with ENSv2`) | [`packages/ens-fleet`](packages/ens-fleet) | Sepolia ENSv2 `PermissionedRegistry` + `PermissionedResolver` + `ENSIP-25` (`AssayAgentRegistry`) + `ENSIP-26` + `ROLE_SET_TEXT` subnames under `assay.eth` |
 | **ParticleCS / Bloxchain** (`Best Governed Agentic App`) | [`packages/bloxchain-guard`](packages/bloxchain-guard), [`packages/contracts`](packages/contracts) | Sepolia `AccountBlox` (`1s` timelock floor) governing `AssayEscrowGuard.sol` and `AssayArena.sol` dispute freezes & slashing |
+
+## Live Mainnet Deployment (Base Mainnet + Hedera Mainnet)
+
+Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** and **Hedera Mainnet (`hedera:mainnet`)**:
+
+```bash
+# 1. Deploy AssayAgentRegistry, AssayEscrowGuard, and AssayArena to Base Mainnet (chain 8453)
+ASSAY_GOVERNANCE_ADDRESS=0xYOUR_MULTISIG ASSAY_AUDITOR_EVM_ADDRESS=0xYOUR_AUDITOR ASSAY_OPEN_INITIAL_ROUND=true \
+  pnpm run deploy:base -- --private-key $DEPLOYER_KEY
+
+# 2. Provision Hedera Mainnet HCS Scorecard & P&L topics
+HEDERA_NETWORK=hedera:mainnet HEDERA_ACCOUNT_ID=0.0.XXXX HEDERA_PRIVATE_KEY=0xYOUR_KEY \
+  pnpm run bootstrap:live -- --create-topics
+
+# 3. Set NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, ASSAY_SIMULATE_X402=0, HEDERA_NETWORK=hedera:mainnet,
+#    HCS topic IDs, and optional KV_REST_API_URL/KV_REST_API_TOKEN in Vercel env vars, then redeploy.
+```
