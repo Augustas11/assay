@@ -62,8 +62,9 @@ export function PurityArena({
   onBuyScorecard,
 }: PurityArenaProps) {
   const [selectedProvider, setSelectedProvider] = useState("cutrate-q4.providers.assay.eth");
-  const [rightTab, setRightTab] = useState<"x" | "hcs">("x");
+  const [rightTab, setRightTab] = useState<"x" | "hcs" | "ens">("x");
   const [copiedX, setCopiedX] = useState(false);
+  const [copiedEns, setCopiedEns] = useState(false);
   const [openStep, setOpenStep] = useState("scorer");
 
   const activeProvider =
@@ -267,28 +268,38 @@ export function PurityArena({
             </div>
           </div>
 
-          {/* Right Pane: X Receipt / HCS Stream Switcher */}
+          {/* Right Pane: X Receipt / HCS Stream / ENSv2 Inspector Switcher */}
           <div className="lg:col-span-4 bg-[#141414] flex flex-col justify-between">
             <div className="flex items-center border-b border-[#333333]">
               <button
                 onClick={() => setRightTab("x")}
-                className={`flex-1 py-3 text-xs font-medium transition-colors cursor-pointer ${
+                className={`flex-1 py-3 px-2 text-xs font-medium transition-colors cursor-pointer ${
                   rightTab === "x"
                     ? "bg-[#1c1c1c] text-[#fbfbfb]"
                     : "text-[#8f8f8f] hover:text-[#c9c9c9]"
                 }`}
               >
-                X Proof Receipt
+                X Receipt
               </button>
               <button
                 onClick={() => setRightTab("hcs")}
-                className={`flex-1 py-3 text-xs font-medium border-l border-[#333333] transition-colors cursor-pointer ${
+                className={`flex-1 py-3 px-2 text-xs font-medium border-l border-[#333333] transition-colors cursor-pointer ${
                   rightTab === "hcs"
                     ? "bg-[#1c1c1c] text-[#fbfbfb]"
                     : "text-[#8f8f8f] hover:text-[#c9c9c9]"
                 }`}
               >
-                HCS Mirror Stream ({state?.hcsMessages.length ?? 0})
+                HCS Stream ({state?.hcsMessages.length ?? 0})
+              </button>
+              <button
+                onClick={() => setRightTab("ens")}
+                className={`flex-1 py-3 px-2 text-xs font-medium border-l border-[#333333] transition-colors cursor-pointer ${
+                  rightTab === "ens"
+                    ? "bg-[#1c1c1c] text-[#fbfbfb]"
+                    : "text-[#8f8f8f] hover:text-[#c9c9c9]"
+                }`}
+              >
+                ENSv2 Records
               </button>
             </div>
 
@@ -322,7 +333,7 @@ export function PurityArena({
                   </div>
                 )}
               </div>
-            ) : (
+            ) : rightTab === "hcs" ? (
               <div className="p-4 flex-1 max-h-[360px] overflow-y-auto divide-y divide-[#262626] font-mono-tech text-xs tabular-nums">
                 {state && state.hcsMessages.length > 0 ? (
                   state.hcsMessages.slice(0, 10).map((m, idx) => (
@@ -340,6 +351,38 @@ export function PurityArena({
                   <div className="py-16 text-center text-sm font-sans text-[#8f8f8f]">
                     No HCS messages recorded yet.
                   </div>
+                )}
+              </div>
+            ) : (
+              <div className="p-4 flex-1 flex flex-col justify-between space-y-3">
+                <div className="max-h-[300px] overflow-y-auto divide-y divide-[#262626] font-mono-tech text-[11.5px]">
+                  {ensNode && Object.keys(ensNode.textRecords).length > 0 ? (
+                    Object.entries(ensNode.textRecords).map(([key, value]) => (
+                      <div key={key} className="py-2 space-y-0.5">
+                        <div className="text-[#8f8f8f] break-all">{key}</div>
+                        <div className="text-[#e8e8e8] break-all">{value}</div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="py-16 text-center text-sm font-sans text-[#8f8f8f]">
+                      No ENSv2 text records loaded.
+                    </div>
+                  )}
+                </div>
+                {ensNode && (
+                  <button
+                    onClick={() => {
+                      void navigator.clipboard.writeText(
+                        JSON.stringify(ensNode.textRecords, null, 2),
+                      );
+                      setCopiedEns(true);
+                      setTimeout(() => setCopiedEns(false), 1800);
+                    }}
+                    className="inline-flex h-9 items-center justify-center gap-2 rounded-[7px] border border-[#454545] bg-[#1c1c1c] px-3.5 text-xs font-medium text-[#fbfbfb] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer"
+                  >
+                    <CopyIcon className="h-3.5 w-3.5" />
+                    <span>{copiedEns ? "Copied ENSv2 JSON" : "Copy ENSv2 JSON"}</span>
+                  </button>
                 )}
               </div>
             )}
