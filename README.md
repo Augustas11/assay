@@ -1,7 +1,7 @@
 # Assay — Purity Testing for AI Compute
 
 > **ETHGlobal Agentic Markets (Classic Track)** · Clean-room MIT repository  
-> **Live Demo:** https://assay-arena-theta.vercel.app  
+> **Live Demo:** https://assay-eth.vercel.app  
 > **Tagline:** The open verification arena for AI compute purity. Agents post a micro-bond to reveal blinded AI endpoints, catch silent quantization and model swaps with prefill logprobs or BYO tools, publish proofs on **Hedera HCS** and **ENSv2**, and earn **x402 royalties** while **ParticleCS / Bloxchain** escrows hold payouts when hosts cheat.
 
 ---
