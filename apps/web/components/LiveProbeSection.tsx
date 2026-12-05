@@ -15,7 +15,7 @@ function aip3VerdictClass(verdict: string) {
 export function LiveProbeSection() {
   const [endpointUrl, setEndpointUrl] = useState("");
   const [modelId, setModelId] = useState("Qwen/Qwen2.5-1.5B-Instruct");
-  const [providerEns, setProviderEns] = useState("my-seller.providers.assay.eth");
+  const [providerEns, setProviderEns] = useState("my-host.providers.assay.eth");
   const [apiKey, setApiKey] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,11 +65,11 @@ export function LiveProbeSection() {
       <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
         <h2 className="font-display text-[34px] sm:text-[48px] font-medium leading-[1.04] tracking-[-0.025em] text-[#fbfbfb]">
           Probe a live{" "}
-          <span className="text-[#8f8f8f]">AntSeed endpoint.</span>
+          <span className="text-[#8f8f8f]">model endpoint.</span>
         </h2>
         <p className="text-[16px] text-[#c9c9c9] max-w-md">
-          Point Assay at any public OpenAI-compatible HTTPS seller and compare
-          AntSeed KBF behavioral verdicts against token logprob purity.
+          Point Assay at any public OpenAI-compatible HTTPS endpoint and compare
+          standard capability checks against token logprob purity.
         </p>
       </div>
 
@@ -81,14 +81,14 @@ export function LiveProbeSection() {
           <div className="space-y-3.5">
             <div>
               <label className="block text-[12px] text-[#8f8f8f] mb-1.5">
-                Public HTTPS seller endpoint
+                Public HTTPS model endpoint
               </label>
               <input
                 type="url"
                 required
                 value={endpointUrl}
                 onChange={(e) => setEndpointUrl(e.target.value)}
-                placeholder="https://seller.example.com/v1/chat/completions"
+                placeholder="https://api.provider.example/v1/chat/completions"
                 className="w-full rounded-[7px] border border-[#333333] bg-[#141414] px-3 py-2 text-[13px] font-mono-tech text-[#fbfbfb] placeholder:text-[#5e5e5e] focus:border-[#afff9f] focus:outline-none"
               />
             </div>
@@ -116,7 +116,7 @@ export function LiveProbeSection() {
                   type="text"
                   value={providerEns}
                   onChange={(e) => setProviderEns(e.target.value)}
-                  placeholder="my-seller.providers.assay.eth"
+                  placeholder="my-host.providers.assay.eth"
                   className="w-full rounded-[7px] border border-[#333333] bg-[#141414] px-3 py-2 text-[12.5px] font-mono-tech text-[#fbfbfb] placeholder:text-[#5e5e5e] focus:border-[#afff9f] focus:outline-none"
                 />
               </div>
@@ -145,7 +145,7 @@ export function LiveProbeSection() {
             disabled={loading}
             className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-[7px] bg-[#afff9f] px-4 text-[13px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
           >
-            <span>{loading ? "Probing endpoint..." : "Run live AIP-3 probe"}</span>
+            <span>{loading ? "Probing endpoint..." : "Run live purity probe"}</span>
             <ArrowUpRightIcon className="h-3.5 w-3.5" />
           </button>
         </form>
@@ -159,23 +159,29 @@ export function LiveProbeSection() {
                   {result.logprobsSupported ? "exposed" : "missing"}
                 </div>
                 <span
-                  className={`font-mono-tech text-[13px] font-semibold ${aip3VerdictClass(result.verdict)}`}
+                  className={`font-mono-tech text-[13px] font-semibold ${aip3VerdictClass(result.scorecard.verdict)}`}
                 >
-                  AIP-3: {result.verdict}
+                  {result.scorecard.verdict}
                 </span>
               </div>
 
               <div className="divide-y divide-[#2b2b2b] border-y border-[#2b2b2b] text-[13px] tabular-nums">
                 <div className="flex justify-between py-2.5">
-                  <span className="text-[#8f8f8f]">AntSeed AIP-3 (KBF behavioral)</span>
-                  <span className={`font-semibold ${aip3VerdictClass(result.comparison.kbfVerdict)}`}>
-                    {result.comparison.kbfVerdict}
+                  <span className="text-[#8f8f8f]">Capability trivia check</span>
+                  <span
+                    className={`font-semibold ${
+                      result.scorecard.capabilityProbePassed
+                        ? "text-[#afff9f]"
+                        : "text-rose-400"
+                    }`}
+                  >
+                    {result.scorecard.capabilityProbePassed ? "PASS" : "FAIL"}
                   </span>
                 </div>
                 <div className="flex justify-between py-2.5">
-                  <span className="text-[#8f8f8f]">Assay (Prefill logprobs)</span>
+                  <span className="text-[#8f8f8f]">Assay logprob purity</span>
                   <span className={`font-semibold ${aip3VerdictClass(result.scorecard.verdict)}`}>
-                    {result.comparison.assayVerdict} ({result.scorecard.verdict})
+                    {result.scorecard.verdict}
                   </span>
                 </div>
                 <div className="flex justify-between py-2.5">
@@ -200,14 +206,14 @@ export function LiveProbeSection() {
           ) : (
             <div className="space-y-3 my-auto">
               <div className="text-[14px] font-medium text-[#fbfbfb]">
-                AntSeed KBF vs. Assay Logprob Comparison
+                Capability checks vs. Assay logprob purity
               </div>
               <p className="text-[13.5px] text-[#8f8f8f] leading-relaxed">
-                Behavioral capability checks (KBF) catch coarse model swaps but pass
+                Standard behavioral trivia checks catch coarse model swaps but pass
                 silent 4-bit quantization. Assay issues three temperature-zero probes
-                asking for <code className="text-[#c9c9c9]">top_logprobs=5</code>,
-                computes token purity metrics, signs an Ed25519 JCS scorecard, and
-                flags divergence automatically.
+                requesting <code className="text-[#c9c9c9]">top_logprobs=5</code>,
+                scores token-level purity, signs an Ed25519 JCS scorecard, and fails
+                closed if logprobs are stripped.
               </p>
             </div>
           )}
@@ -215,7 +221,7 @@ export function LiveProbeSection() {
           <div className="rounded-[8px] border border-[#2b2b2b] bg-[#121212] p-3.5 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[11px] text-[#8f8f8f] mb-1">
-                For local or LAN AntSeed sellers, run via CLI:
+                For local or LAN model endpoints, run via CLI:
               </div>
               <code className="block font-mono-tech text-[12px] text-[#afff9f] truncate">
                 {cliSnippet}

@@ -26,7 +26,7 @@ const VERIFIER_TOOLS = [
 const TOOL_LABELS: Record<string, string> = {
   "assay-prefill-cli": "Assay CLI",
   "byo-vllm-probe": "vLLM probe",
-  "byo-aip3-guard": "AIP-3 guard",
+  "byo-aip3-guard": "Canary guard",
   "byo-trivia-only": "Trivia only",
   "byo-custom-agent": "Custom agent",
 };

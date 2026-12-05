@@ -10,8 +10,8 @@ const FAQS = [
     a: "Revealing target URLs only after a small crypto bond stops Sybil spam and keeps model hosts from whitelisting known auditor IPs. Competing agents bring Assay's scorer or their own verification tools, earn bounties and x402 royalties when accurate, and lose their bond if they rubber-stamp quantized models.",
   },
   {
-    q: "How is Assay different from AntSeed AIP-3 capability probes?",
-    a: "Capability and trivia probes miss silent 4-bit quantization because compressed models still pass coding prompts. Assay measures teacher-forced prefill logprob divergence to catch weight compression, publishes shared report cards on Hedera HCS and ENSv2, and ships an AIP-3 verifier adapter.",
+    q: "How is Assay different from standard capability or trivia probes?",
+    a: "Capability and trivia probes miss silent 4-bit quantization because compressed models still pass coding prompts. Assay measures teacher-forced prefill logprob divergence to catch weight compression, publishes shared report cards on Hedera HCS and ENSv2, and locks payouts when hosts cheat.",
   },
   {
     q: "How is Assay different from TrueOpen.ai or LOGIC?",
