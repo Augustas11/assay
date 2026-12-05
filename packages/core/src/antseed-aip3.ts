@@ -165,6 +165,7 @@ interface EndpointProbeOutcome {
   reasoningPresent: boolean;
   capabilityProbePassed: boolean;
   hasLogprobs: boolean;
+  logprobsRejected?: boolean;
 }
 
 /** Map Assay's purity classification to the AntSeed AIP-3 verdict union. */
@@ -390,27 +391,48 @@ async function fetchChatProbe(
     headers.Authorization = `Bearer ${options.apiKey}`;
   }
 
-  const bodyPayload: Record<string, unknown> = {
+  const basePayload: Record<string, unknown> = {
     model: modelId,
     messages: [{ role: "user", content: probe.prompt }],
     temperature: 0,
-    max_tokens: 256,
+    max_tokens: 512,
   };
-  if (options.requestLogprobs) {
-    bodyPayload.logprobs = true;
-    bodyPayload.top_logprobs = 5;
-  }
 
-  const res = await fetchWithRetry(
+  const firstPayload: Record<string, unknown> = options.requestLogprobs
+    ? { ...basePayload, logprobs: true, top_logprobs: 5, seed: 42 }
+    : basePayload;
+
+  let res = await fetchWithRetry(
     url,
     {
       method: "POST",
       headers,
       signal: AbortSignal.timeout(options.timeoutMs),
-      body: JSON.stringify(bodyPayload),
+      body: JSON.stringify(firstPayload),
     },
     options.maxRetries,
   );
+
+  let logprobsRejected = false;
+  if (
+    !res.ok &&
+    options.requestLogprobs &&
+    (res.status === 400 || res.status === 422)
+  ) {
+    // Discard optional logprobs/seed and fall back to the minimal universal payload.
+    await res.body?.cancel().catch(() => {});
+    logprobsRejected = true;
+    res = await fetchWithRetry(
+      url,
+      {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(options.timeoutMs),
+        body: JSON.stringify(basePayload),
+      },
+      options.maxRetries,
+    );
+  }
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
@@ -441,6 +463,7 @@ async function fetchChatProbe(
     reasoningPresent,
     capabilityProbePassed,
     hasLogprobs,
+    logprobsRejected,
   };
 }
 
@@ -630,6 +653,7 @@ function buildDiagnosticsFindings(params: {
   claimedModelId: string;
   capabilityPassed: boolean;
   selfReportedLogprobsIgnored: boolean;
+  sellerRejectedLogprobs?: boolean;
   reasoningParity?: ReasoningParityStatus;
   referenceAgreementRate?: number;
 }): string[] {
@@ -649,6 +673,12 @@ function buildDiagnosticsFindings(params: {
 
   if (!params.capabilityPassed) {
     findings.push("Target failed one or more deterministic capability checks.");
+  }
+
+  if (params.sellerRejectedLogprobs) {
+    findings.push(
+      "Target endpoint rejected logprobs parameter (HTTP 400/422); automatically retried with plain chat completion.",
+    );
   }
 
   if (params.selfReportedLogprobsIgnored) {
@@ -702,17 +732,23 @@ export async function probeOpenAiCompatibleEndpoint(
   const concurrency = ctx.concurrency ?? 1;
   const maxRetries = ctx.maxRetries ?? 2;
 
+  let sellerRejectedLogprobs = false;
   const targetOutcomes = await runWithConcurrency(
     DEFAULT_LIVE_PROBES,
     concurrency,
-    (probe) =>
-      fetchChatProbe(sellerUrl, ctx.modelId, probe, {
+    async (probe) => {
+      const outcome = await fetchChatProbe(sellerUrl, ctx.modelId, probe, {
         apiKey: ctx.apiKey,
         timeoutMs,
         maxRetries,
-        requestLogprobs: true,
+        requestLogprobs: !sellerRejectedLogprobs,
         label: "Seller",
-      }),
+      });
+      if (outcome.logprobsRejected) {
+        sellerRejectedLogprobs = true;
+      }
+      return outcome;
+    },
   );
 
   const logprobsSupported = targetOutcomes.some((o) => o.hasLogprobs);
@@ -921,6 +957,7 @@ export async function probeOpenAiCompatibleEndpoint(
     claimedModelId: ctx.modelId,
     capabilityPassed: targetCapabilityPassed,
     selfReportedLogprobsIgnored: logprobsSupported,
+    sellerRejectedLogprobs,
     reasoningParity,
     referenceAgreementRate,
   });

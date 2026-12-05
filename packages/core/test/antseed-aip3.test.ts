@@ -483,4 +483,46 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
       },
     );
   });
+
+  it("falls back automatically to plain chat completions when a seller rejects logprobs with HTTP 400", async () => {
+    const verifier = createAssayAip3Verifier();
+    let totalCalls = 0;
+    let rejectedCalls = 0;
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        totalCalls += 1;
+        const body = JSON.parse(rawBody) as {
+          messages?: Array<{ content?: string }>;
+          logprobs?: unknown;
+          top_logprobs?: unknown;
+          seed?: unknown;
+        };
+        if ("logprobs" in body || "top_logprobs" in body || "seed" in body) {
+          rejectedCalls += 1;
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "unsupported parameters: logprobs, top_logprobs" }));
+          return;
+        }
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "");
+        const payload = makeOpenAiPayload(answer, 1.0, -0.05, {
+          includeLogprobs: false,
+          model: "zai-org/glm-5.3-flash-uncensored",
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      },
+      async (url) => {
+        const res = await verifier.runAudit({
+          modelId: "zai-org/glm-5.3-flash-uncensored",
+          sellerEndpoint: url,
+        });
+        // Probe 1 hits HTTP 400 once, retries cleanly, and probes 2..4 skip logprobs (5 calls total).
+        expect(rejectedCalls).toBe(1);
+        expect(totalCalls).toBe(5);
+        expect(res.scorecard.capabilityProbePassed).toBe(true);
+        expect(res.diagnostics.findings.some((f) => f.includes("rejected logprobs"))).toBe(true);
+      },
+    );
+  });
 });
