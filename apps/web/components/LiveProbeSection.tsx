@@ -259,13 +259,24 @@ export function LiveProbeSection() {
                   </span>
                 </div>
                 {diagnostics.verificationMode === "REFERENCE_DIFFERENTIAL" ? (
-                  <div className="flex justify-between py-2.5">
-                    <span className="text-[#8f8f8f]">Reference agreement / exact</span>
-                    <span className="text-[#fbfbfb] font-mono-tech">
-                      {((diagnostics.referenceAgreementRate ?? 0) * 100).toFixed(1)}% /{" "}
-                      {((diagnostics.exactMatchRate ?? 0) * 100).toFixed(1)}%
-                    </span>
-                  </div>
+                  <>
+                    <div className="flex justify-between py-2.5">
+                      <span className="text-[#8f8f8f]">Reference agreement / exact</span>
+                      <span className="text-[#fbfbfb] font-mono-tech">
+                        {((diagnostics.referenceAgreementRate ?? 0) * 100).toFixed(1)}% /{" "}
+                        {((diagnostics.exactMatchRate ?? 0) * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                    {typeof diagnostics.referenceSelfAgreement === "number" && (
+                      <div className="flex justify-between py-2.5">
+                        <span className="text-[#8f8f8f]">Reference self-check / cutoff</span>
+                        <span className="text-[#c9c9c9] font-mono-tech">
+                          {(diagnostics.referenceSelfAgreement * 100).toFixed(1)}% / ≥
+                          {((diagnostics.calibratedConsistentThreshold ?? 0.8) * 100).toFixed(1)}%
+                        </span>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="flex justify-between py-2.5">
                     <span className="text-[#8f8f8f]">Prefill Top-1 / mean logprob</span>

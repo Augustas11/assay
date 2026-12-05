@@ -9,6 +9,7 @@ interface CliArgs {
   referenceModel?: string;
   referenceApiKey?: string;
   referenceMode: "auto" | "differential" | "prefill";
+  calibrateReference: boolean;
   concurrency: number;
   timeoutMs: number;
   json: boolean;
@@ -29,6 +30,7 @@ function parseArgs(argv: string[]): CliArgs {
       envRefMode === "differential" || envRefMode === "prefill"
         ? envRefMode
         : "auto",
+    calibrateReference: true,
     concurrency: 1,
     timeoutMs: 30_000,
     json: false,
@@ -41,6 +43,8 @@ function parseArgs(argv: string[]): CliArgs {
       args.help = true;
     } else if (flag === "--json") {
       args.json = true;
+    } else if (flag === "--no-calibrate") {
+      args.calibrateReference = false;
     } else if (flag === "--url" && argv[i + 1]) {
       args.url = argv[++i];
     } else if (flag === "--model" && argv[i + 1]) {
@@ -87,6 +91,7 @@ function printUsage(): void {
       "  --reference-model <id>        Model ID on reference endpoint if different (or ASSAY_REFERENCE_MODEL)",
       "  --reference-api-key <key>     Optional Bearer API key for reference endpoint (or ASSAY_REFERENCE_API_KEY)",
       "  --reference-mode <mode>       auto | differential | prefill (default: auto)",
+      "  --no-calibrate                Skip second reference pass in differential mode (use static 80%/45% cutoffs)",
       "  --concurrency <n>             Max concurrent probe requests per endpoint (default: 1)",
       "  --ens <name>                  Provider ENS identifier (default: live-seller.providers.assay.eth)",
       "  --api-key <key>               Optional Bearer API key for target seller (or ASSAY_TARGET_API_KEY)",
@@ -120,6 +125,7 @@ async function main(): Promise<void> {
     referenceModelId: args.referenceModel,
     referenceApiKey: args.referenceApiKey,
     referenceMode: args.referenceMode,
+    calibrateReference: args.calibrateReference,
     concurrency: args.concurrency,
     timeoutMs: args.timeoutMs,
   });
@@ -152,6 +158,11 @@ async function main(): Promise<void> {
   if (typeof d.referenceAgreementRate === "number") {
     console.log(
       `Ref Agreement:      ${(d.referenceAgreementRate * 100).toFixed(1)}% (exact=${((d.exactMatchRate ?? 0) * 100).toFixed(1)}%)`,
+    );
+  }
+  if (typeof d.referenceSelfAgreement === "number") {
+    console.log(
+      `Ref Self-Check:     ${(d.referenceSelfAgreement * 100).toFixed(1)}% (consistent>=${((d.calibratedConsistentThreshold ?? 0.8) * 100).toFixed(1)}%, swap<${((d.calibratedSwapThreshold ?? 0.45) * 100).toFixed(1)}%)`,
     );
   }
   console.log(`Capability Check:   ${result.scorecard.capabilityProbePassed ? "PASS" : "FAIL"} (${result.comparison.kbfVerdict})`);

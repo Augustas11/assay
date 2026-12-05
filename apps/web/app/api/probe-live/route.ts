@@ -13,6 +13,7 @@ interface ProbeLiveBody {
   referenceModelId?: string;
   referenceApiKey?: string;
   referenceMode?: "auto" | "differential" | "prefill";
+  calibrateReference?: boolean;
 }
 
 function isBlockedPrivateIpv4(host: string): boolean {
@@ -109,6 +110,7 @@ export async function POST(req: Request) {
       referenceModelId: body.referenceModelId?.trim() || undefined,
       referenceApiKey: body.referenceApiKey?.trim() || undefined,
       referenceMode: refMode,
+      calibrateReference: body.calibrateReference ?? true,
       concurrency: 1,
       timeoutMs: 25_000,
     });
