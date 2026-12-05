@@ -1,6 +1,7 @@
 import {
   computeArenaTargetCommitment,
   readLatestArenaRoundId,
+  readLiveArenaRoundFromChain,
   verifyArenaBondReceipt,
   verifyArenaClaimReceipt,
   verifyArenaRoundOpenedReceipt,
@@ -10,7 +11,7 @@ import {
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import {
-  consumeArenaTxHash,
+  deleteSealedRound,
   getClientIp,
   isArenaTxHashConsumed,
   RequestConflictError,
@@ -203,20 +204,26 @@ export async function POST(req: Request) {
         );
       }
 
-      const { result: arenaRound, ch } = await withLiveTxMutation({
-        action: "open",
-        txHash: openTxHash,
-        isLive,
-        mutate: (targetCh) => targetCh.openLiveRound(preimage),
-      });
-      return NextResponse.json(
-        serializeJsonSafe({ result: { arenaRound }, state: ch.getState() }),
-      );
+      try {
+        const { result: arenaRound, ch } = await withLiveTxMutation({
+          action: "open",
+          txHash: openTxHash,
+          isLive,
+          mutate: (targetCh) => targetCh.openLiveRound(preimage),
+        });
+        return NextResponse.json(
+          serializeJsonSafe({ result: { arenaRound }, state: ch.getState() }),
+        );
+      } catch (openErr) {
+        await deleteSealedRound(preimage.roundId).catch(() => undefined);
+        throw openErr;
+      }
     }
 
     if (body.action === "bond") {
       let txHash = body.txHash?.trim() as `0x${string}` | undefined;
       let canonicalAuditor = body.auditorEns;
+      let activeRoundId: bigint | undefined;
       if (isLive && arenaAddress) {
         const verifiedTx = assertTxHash(body.txHash);
         txHash = verifiedTx;
@@ -226,7 +233,7 @@ export async function POST(req: Request) {
             { status: 409 },
           );
         }
-        const activeRoundId = await readLatestArenaRoundId(
+        activeRoundId = await readLatestArenaRoundId(
           rpcUrl,
           arenaAddress,
           expectedChainId,
@@ -252,6 +259,22 @@ export async function POST(req: Request) {
         txHash,
         isLive,
         mutate: async (targetCh) => {
+          if (isLive && arenaAddress && activeRoundId !== undefined) {
+            const targetId = Number(activeRoundId);
+            if (targetCh.getState().arenaRound.roundId !== targetId) {
+              const summary = await readLiveArenaRoundFromChain({
+                rpcUrl,
+                arenaAddress,
+                expectedChainId,
+              });
+              if (summary) targetCh.syncLiveRoundFromChain(summary);
+              if (targetCh.getState().arenaRound.roundId !== targetId) {
+                throw new RequestConflictError(
+                  `Active round #${targetId} is not synced yet; retry once opened`,
+                );
+              }
+            }
+          }
           try {
             return await targetCh.postArenaBond(canonicalAuditor, body.verifierTool, txHash);
           } catch (err) {
@@ -271,6 +294,7 @@ export async function POST(req: Request) {
       let verifierTool = body.verifierTool;
       let verdict = body.verdict;
       let txHash = body.txHash?.trim() as `0x${string}` | undefined;
+      let activeRoundId: bigint | undefined;
 
       if (isLive && arenaAddress) {
         const verifiedTx = assertTxHash(body.txHash);
@@ -281,7 +305,7 @@ export async function POST(req: Request) {
             { status: 409 },
           );
         }
-        const activeRoundId = await readLatestArenaRoundId(
+        activeRoundId = await readLatestArenaRoundId(
           rpcUrl,
           arenaAddress,
           expectedChainId,
@@ -314,6 +338,22 @@ export async function POST(req: Request) {
         txHash,
         isLive,
         mutate: async (targetCh) => {
+          if (isLive && arenaAddress && activeRoundId !== undefined) {
+            const targetId = Number(activeRoundId);
+            if (targetCh.getState().arenaRound.roundId !== targetId) {
+              const summary = await readLiveArenaRoundFromChain({
+                rpcUrl,
+                arenaAddress,
+                expectedChainId,
+              });
+              if (summary) targetCh.syncLiveRoundFromChain(summary);
+              if (targetCh.getState().arenaRound.roundId !== targetId) {
+                throw new RequestConflictError(
+                  `Active round #${targetId} mismatch; wait for round sync`,
+                );
+              }
+            }
+          }
           try {
             return await targetCh.submitArenaVerdict({
               auditorEns,

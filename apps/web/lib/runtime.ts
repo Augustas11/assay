@@ -6,22 +6,29 @@ import {
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-const globalKey = "__assay_clearinghouse__" as const;
+const memSnapshotKey = "__assay_mem_snapshot__" as const;
 const sealedMemKey = "__assay_sealed_mem__" as const;
 const nonceMemKey = "__assay_nonce_mem__" as const;
 const txMemKey = "__assay_tx_mem__" as const;
 const memVersionKey = "__assay_mem_version__" as const;
 const KV_STATE_KEY = "assay:state:v1";
 const KV_VERSION_KEY = "assay:state:version";
+const TX_TTL_SEC = 2_592_000;
 const SUPPORTED_BASE_CHAIN_IDS = new Set([8453, 84532]);
 
 const CAS_PERSIST_LUA = `
+if KEYS[3] ~= "" and redis.call('EXISTS', KEYS[3]) == 1 then
+  return -1
+end
 local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
 if cur ~= tonumber(ARGV[1]) then
   return 0
 end
 redis.call('SET', KEYS[1], ARGV[2])
 redis.call('SET', KEYS[2], ARGV[3])
+if KEYS[3] ~= "" then
+  redis.call('SET', KEYS[3], '1', 'EX', tonumber(ARGV[4]))
+end
 return 1
 `.trim();
 
@@ -66,10 +73,21 @@ function parseArenaAddress(): `0x${string}` | null {
   return null;
 }
 
-/** Single source of truth for runtime mode across all API routes and persistence helpers. Fails closed in live mode. */
+/** Single source of truth for runtime mode across all API routes and persistence helpers. Fails closed in live mode or ambiguous config. */
 export function resolveRuntimeMode(): AssayRuntimeMode {
-  const simulate = process.env.ASSAY_SIMULATE_X402 !== "0";
+  const rawSim = process.env.ASSAY_SIMULATE_X402;
   const arenaAddress = parseArenaAddress();
+  if (rawSim !== undefined && rawSim !== "0" && rawSim !== "1") {
+    throw new Error(
+      `Invalid ASSAY_SIMULATE_X402 value '${rawSim}'; must be explicitly '0' or '1'`,
+    );
+  }
+  if (arenaAddress !== null && rawSim !== "0" && rawSim !== "1") {
+    throw new Error(
+      "NEXT_PUBLIC_ASSAY_ARENA_ADDRESS is set without explicit ASSAY_SIMULATE_X402 ('0' or '1')",
+    );
+  }
+  const simulate = rawSim !== "0";
   const rawChainId = Number(process.env.NEXT_PUBLIC_ASSAY_CHAIN_ID ?? 8453);
   const chainId = Number.isInteger(rawChainId) && rawChainId > 0 ? rawChainId : 8453;
   const defaultRpc =
@@ -115,7 +133,7 @@ export function resolveRuntimeMode(): AssayRuntimeMode {
 }
 
 export function isLivePersistenceRequired(): boolean {
-  return process.env.ASSAY_SIMULATE_X402 === "0";
+  return resolveRuntimeMode().mode === "live";
 }
 
 export function getClientIp(req: Request): string {
@@ -208,28 +226,42 @@ function setMemVersion(v: number): void {
   g[memVersionKey] = v;
 }
 
-export function getClearinghouse(): AssayClearinghouse {
-  const g = globalThis as unknown as Record<string, AssayClearinghouse | undefined>;
-  if (!g[globalKey]) {
-    g[globalKey] = new AssayClearinghouse({
-      simulate: process.env.ASSAY_SIMULATE_X402 !== "0",
-      network:
-        process.env.HEDERA_NETWORK === "hedera:mainnet"
-          ? "hedera:mainnet"
-          : "hedera:testnet",
-    });
-  }
-  return g[globalKey]!;
+function getMemSnapshot(): Partial<AssayClearinghouseSnapshot> | null {
+  const g = globalThis as unknown as Record<
+    string,
+    Partial<AssayClearinghouseSnapshot> | undefined
+  >;
+  return g[memSnapshotKey] ?? null;
 }
 
-/** Re-hydrate state on every request from KV/file so concurrent serverless lambdas stay consistent; fail closed in live mode. */
+function setMemSnapshot(snap: Partial<AssayClearinghouseSnapshot>): void {
+  const g = globalThis as unknown as Record<
+    string,
+    Partial<AssayClearinghouseSnapshot> | undefined
+  >;
+  g[memSnapshotKey] = snap;
+}
+
+/** Instantiate an isolated per-request AssayClearinghouse so concurrent requests never share mutable state (P1-A). */
+export function getClearinghouse(mode?: AssayRuntimeMode): AssayClearinghouse {
+  const resolved = mode ?? resolveRuntimeMode();
+  return new AssayClearinghouse({
+    simulate: resolved.mode !== "live",
+    network:
+      process.env.HEDERA_NETWORK === "hedera:mainnet"
+        ? "hedera:mainnet"
+        : "hedera:testnet",
+  });
+}
+
+/** Hydrate a fresh per-request state instance from KV/file so concurrent serverless requests stay isolated; fail closed in live mode. */
 export async function loadClearinghouseWithVersion(): Promise<{
   ch: AssayClearinghouse;
   version: number;
 }> {
-  const ch = getClearinghouse();
   const mode = resolveRuntimeMode();
   const liveReq = mode.mode === "live";
+  const ch = getClearinghouse(mode);
   const kv = kvConfig();
 
   try {
@@ -244,7 +276,7 @@ export async function loadClearinghouseWithVersion(): Promise<{
       const ver = rawVer !== null && rawVer !== undefined ? Number(rawVer) : 0;
       return { ch, version: Number.isFinite(ver) ? ver : 0 };
     }
-    const snap = await readSnapshotFromFile();
+    const snap = (await readSnapshotFromFile()) ?? getMemSnapshot();
     if (snap) {
       ch.hydrateSnapshot(snap);
     }
@@ -264,10 +296,11 @@ export async function loadClearinghouse(): Promise<AssayClearinghouse> {
   return ch;
 }
 
-/** Persist mutated clearinghouse state with optimistic CAS version check; fail closed in live mode. */
+/** Persist mutated clearinghouse state and optional single-use txHash lock in a single atomic Lua CAS operation; fail closed in live mode. */
 export async function persistClearinghouseCas(
   ch: AssayClearinghouse,
   expectedVersion: number,
+  txLock?: { action: string; txHash: `0x${string}` },
 ): Promise<number> {
   const mode = resolveRuntimeMode();
   const liveReq = mode.mode === "live";
@@ -277,25 +310,44 @@ export async function persistClearinghouseCas(
   }
   const nextVersion = expectedVersion + 1;
   const serialized = JSON.stringify(serializeJsonSafe(ch.exportSnapshot()));
+  const txNormalized = txLock
+    ? `${txLock.action}:${txLock.txHash.toLowerCase()}`
+    : "";
+  const txKvKey = txNormalized ? `assay:tx:${txNormalized}` : "";
 
   if (kv) {
-    const res = await kvCommand([
-      "EVAL",
-      CAS_PERSIST_LUA,
-      2,
-      KV_VERSION_KEY,
-      KV_STATE_KEY,
-      String(expectedVersion),
-      String(nextVersion),
-      serialized,
-    ]);
-    if (Number(res) !== 1) {
+    const res = Number(
+      await kvCommand([
+        "EVAL",
+        CAS_PERSIST_LUA,
+        3,
+        KV_VERSION_KEY,
+        KV_STATE_KEY,
+        txKvKey,
+        String(expectedVersion),
+        String(nextVersion),
+        serialized,
+        String(TX_TTL_SEC),
+      ]),
+    );
+    if (res === -1) {
+      throw new RequestConflictError("Transaction hash has already been processed");
+    }
+    if (res !== 1) {
       throw new StateConflictError();
     }
   } else {
+    const set = getMemTxSet();
+    if (txNormalized && set.has(txNormalized)) {
+      throw new RequestConflictError("Transaction hash has already been processed");
+    }
     if (getMemVersion() !== expectedVersion) {
       throw new StateConflictError();
     }
+    if (txNormalized) {
+      set.add(txNormalized);
+    }
+    setMemSnapshot(JSON.parse(serialized) as Partial<AssayClearinghouseSnapshot>);
     setMemVersion(nextVersion);
   }
 
@@ -326,7 +378,7 @@ export async function withClearinghouseMutation<T>(
   });
 }
 
-/** Execute a state mutation paired with single-use txHash claiming, releasing the txHash lock automatically if CAS/KV persistence fails. */
+/** Execute a state mutation paired with atomic CAS + single-use txHash commit inside Lua so KV failures cannot burn txHashes. */
 export async function withLiveTxMutation<T>(params: {
   action: string;
   txHash?: `0x${string}`;
@@ -339,21 +391,16 @@ export async function withLiveTxMutation<T>(params: {
   while (true) {
     const { ch, version } = await loadClearinghouseWithVersion();
     const result = await params.mutate(ch);
-    let claimedHere = false;
-    if (params.isLive && params.txHash) {
-      const claimed = await consumeArenaTxHash(params.action, params.txHash);
-      if (!claimed) {
-        throw new RequestConflictError("Transaction hash has already been processed");
-      }
-      claimedHere = true;
-    }
     try {
-      await persistClearinghouseCas(ch, version);
+      await persistClearinghouseCas(
+        ch,
+        version,
+        params.isLive && params.txHash
+          ? { action: params.action, txHash: params.txHash }
+          : undefined,
+      );
       return { result, ch };
     } catch (err) {
-      if (claimedHere && params.txHash) {
-        await releaseArenaTxHash(params.action, params.txHash);
-      }
       if (err instanceof StateConflictError && attempt < maxRetries - 1) {
         attempt += 1;
         continue;
@@ -412,6 +459,16 @@ export async function loadSealedRound(roundId: number): Promise<SealedRoundPreim
     return JSON.parse(raw) as SealedRoundPreimage;
   }
   return getMemSealedMap().get(roundId) ?? null;
+}
+
+/** Roll back a stored sealed round preimage if the accompanying state persistence fails. */
+export async function deleteSealedRound(roundId: number): Promise<void> {
+  const kv = kvConfig();
+  if (kv) {
+    await kvCommand(["DEL", `assay:sealed:${roundId}`]);
+    return;
+  }
+  getMemSealedMap().delete(roundId);
 }
 
 /** Single-use EIP-191 reveal nonce check with 5-minute TTL. */
