@@ -780,6 +780,19 @@ function round4Parity(val: number): number {
   return signed === 0 ? 0 : signed;
 }
 
+function compareCodePoints(a: string, b: string): number {
+  let ia = 0;
+  let ib = 0;
+  while (ia < a.length && ib < b.length) {
+    const cpa = a.codePointAt(ia)!;
+    const cpb = b.codePointAt(ib)!;
+    if (cpa !== cpb) return cpa - cpb;
+    ia += cpa > 0xffff ? 2 : 1;
+    ib += cpb > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
 export function parseCompletionEchoLogprobs(
   payload: OpenAiCompletionResponse,
   promptPrefixLength: number,
@@ -820,7 +833,7 @@ export function parseCompletionEchoLogprobs(
             )
             .sort((a, b) => {
               if (b[1] !== a[1]) return b[1] - a[1];
-              return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
+              return compareCodePoints(a[0], b[0]);
             })
         : [];
     const top0 = sortedTop[0];

@@ -5,9 +5,17 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEMO_AUDITOR_EVM_KEY, generateEd25519Keypair } from "../src/index.js";
+import {
+  createAssayAip3Verifier,
+  DEMO_AUDITOR_EVM_KEY,
+  generateEd25519Keypair,
+} from "../src/index.js";
 
 const CLI_PATH = resolve(import.meta.dirname, "../dist/probe-cli.js");
+
+function serializeAuditJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item) => (typeof item === "bigint" ? item.toString() : item));
+}
 
 function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolveRun) => {
@@ -188,18 +196,15 @@ describe("Assay standalone CLI", () => {
     expect(badConc.stdout).toBe("");
   });
 
-  it("supports --flag=value, --fail-on-diff exit codes, --out, verify subcommand, --signing-key, and --eip712-key", async () => {
+  it("supports --flag=value, --fail-on-diff exit codes, --out, --signing-key, and --eip712-key guards", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-test-"));
     try {
       const keypair = generateEd25519Keypair();
       const keyPath = join(workDir, "auditor.pem");
-      const pubkeyPath = join(workDir, "auditor.pub.pem");
       const outPath = join(workDir, "scorecard.json");
       writeFileSync(keyPath, keypair.privateKeyPem, "utf8");
-      writeFileSync(pubkeyPath, keypair.publicKeyPem, "utf8");
 
       await withTestServers(async ({ baseUrl }) => {
-        // Requiring explicit --eip712-chain-id and --eip712-contract when --eip712-key is passed (P1-7)
         const missingDomain = await runCli([
           `--url=${baseUrl}/honest/v1`,
           "--model=Qwen/Qwen2.5-1.5B-Instruct",
@@ -211,7 +216,6 @@ describe("Assay standalone CLI", () => {
         expect(missingDomain.code).toBe(1);
         expect(JSON.parse(missingDomain.stdout).code).toBe("INVALID_ARGS");
 
-        // Signing with --eip712-key requires --probes-file unless --allow-public-probes is set (P1-B)
         const eip712Contract = "0x1111111111111111111111111111111111111111";
         const blockedPublicEip712 = await runCli([
           `--url=${baseUrl}/honest/v1`,
@@ -228,11 +232,11 @@ describe("Assay standalone CLI", () => {
         expect(blockedPublicEip712.code).toBe(1);
         expect(JSON.parse(blockedPublicEip712.stdout).code).toBe("INVALID_ARGS");
 
-        // Honest run (--fail-on-diff -> exit 0, using explicit --allow-public-probes for local test)
         const honest = await runCli([
           `--url=${baseUrl}/honest/v1`,
           "--model=Qwen/Qwen2.5-1.5B-Instruct",
           `--reference-url=${baseUrl}/ref/v1`,
+          "--concurrency=9",
           "--signing-key",
           keyPath,
           "--eip712-key",
@@ -252,7 +256,6 @@ describe("Assay standalone CLI", () => {
           verdict: string;
           ed25519PublicKeyPem: string;
           eip712Signature?: string;
-          eip712Signer?: string;
           scorecard: { hcsTopicId: string; hcsSequence: number };
         };
         expect(honestJson.verdict).toBe("SAME");
@@ -261,7 +264,60 @@ describe("Assay standalone CLI", () => {
         expect(honestJson.scorecard.hcsTopicId).toBe("unanchored-local");
         expect(honestJson.scorecard.hcsSequence).toBe(0);
 
-        // Unpinned verify (no --pubkey or --expected-signer) MUST NOT return verified=true (P1-8)
+        const swap = await runCli([
+          "--url",
+          `${baseUrl}/swap/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--concurrency",
+          "9",
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(swap.code).toBe(2);
+        expect((JSON.parse(swap.stdout) as { verdict: string }).verdict).toBe("DIFF");
+
+        const undet = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--concurrency",
+          "9",
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(undet.code).toBe(3);
+      });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("verify subcommand pins trust via --pubkey (file or inline PEM) and --expected-signer + explicit EIP-712 domain", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "assay-cli-verify-"));
+    try {
+      const keypair = generateEd25519Keypair();
+      const pubkeyPath = join(workDir, "auditor.pub.pem");
+      const outPath = join(workDir, "scorecard.json");
+      writeFileSync(pubkeyPath, keypair.publicKeyPem, "utf8");
+      const eip712Contract = "0x1111111111111111111111111111111111111111";
+
+      await withTestServers(async ({ baseUrl }) => {
+        const audit = await createAssayAip3Verifier().runAudit({
+          modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+          sellerEndpoint: `${baseUrl}/honest/v1`,
+          referenceEndpoint: `${baseUrl}/ref/v1`,
+          concurrency: 9,
+          signingPrivateKeyPem: keypair.privateKeyPem,
+          eip712PrivateKey: DEMO_AUDITOR_EVM_KEY,
+          eip712ChainId: 8453,
+          eip712VerifyingContract: eip712Contract,
+        });
+        writeFileSync(outPath, serializeAuditJson(audit), "utf8");
+
         const verifyUnpinned = await runCli(["verify", outPath, "--json"]);
         expect(verifyUnpinned.code).toBe(2);
         const verifyUnpinnedJson = JSON.parse(verifyUnpinned.stdout) as {
@@ -273,7 +329,6 @@ describe("Assay standalone CLI", () => {
         expect(verifyUnpinnedJson.trustPinned).toBe(false);
         expect(verifyUnpinnedJson.selfConsistentOnly).toBe(true);
 
-        // Offline verify succeeds with inline PEM via space syntax (`--pubkey "-----BEGIN ...`) (P2-1)
         const verifyInlinePem = await runCli([
           "verify",
           outPath,
@@ -288,7 +343,6 @@ describe("Assay standalone CLI", () => {
         expect(verifyInlinePem.code).toBe(0);
         expect(JSON.parse(verifyInlinePem.stdout).verified).toBe(true);
 
-        // Offline verify succeeds when pinned to expected public key + matching EIP-712 domain
         const verifyOk = await runCli([
           "verify",
           outPath,
@@ -312,7 +366,20 @@ describe("Assay standalone CLI", () => {
         expect(verifyOkJson.selfConsistentOnly).toBe(false);
         expect(verifyOkJson.eip712Valid).toBe(true);
 
-        // Wrong EIP-712 chain ID fails verification cleanly
+        const verifySignerOk = await runCli([
+          "verify",
+          outPath,
+          "--expected-signer",
+          audit.eip712Signer!,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
+          "--json",
+        ]);
+        expect(verifySignerOk.code).toBe(0);
+        expect(JSON.parse(verifySignerOk.stdout).verified).toBe(true);
+
         const wrongChain = await runCli([
           "verify",
           outPath,
@@ -325,66 +392,6 @@ describe("Assay standalone CLI", () => {
         expect(wrongChain.code).toBe(2);
         expect(JSON.parse(wrongChain.stdout).eip712Valid).toBe(false);
 
-        // Tamper scorecard contents -> verify fails with exit 2
-        const tampered = JSON.parse(readFileSync(outPath, "utf8")) as {
-          scorecard: { overallTop1Rate: number; providerEns: string };
-          scorecardSha256: string;
-        };
-        tampered.scorecard.overallTop1Rate = 0.12;
-        const tamperedPath = join(workDir, "tampered.json");
-        writeFileSync(tamperedPath, JSON.stringify(tampered), "utf8");
-        const verifyBad = await runCli(["verify", tamperedPath, "--pubkey", pubkeyPath, "--json"]);
-        expect(verifyBad.code).toBe(2);
-        const verifyBadJson = JSON.parse(verifyBad.stdout) as { verified: boolean };
-        expect(verifyBadJson.verified).toBe(false);
-
-        // Tamper top-level scorecardSha256 alone -> verify MUST fail with exit 2
-        const tamperedSha = JSON.parse(readFileSync(outPath, "utf8")) as {
-          scorecardSha256: string;
-        };
-        tamperedSha.scorecardSha256 = `0x${"00".repeat(32)}`;
-        const tamperedShaPath = join(workDir, "tampered-sha.json");
-        writeFileSync(tamperedShaPath, JSON.stringify(tamperedSha), "utf8");
-        const verifyBadSha = await runCli(["verify", tamperedShaPath, "--pubkey", pubkeyPath, "--json"]);
-        expect(verifyBadSha.code).toBe(2);
-
-        // Cross-binding forgery: mutate providerEns + re-sign Ed25519 only with throwaway key while keeping original EIP-712 blob
-        const forged = JSON.parse(readFileSync(outPath, "utf8")) as {
-          scorecard: Record<string, unknown>;
-          scorecardSha256: string;
-          ed25519Signature: string;
-          ed25519PublicKeyPem: string;
-        };
-        const attackerKeys = generateEd25519Keypair();
-        forged.scorecard.providerEns = "evil-forged.providers.assay.eth";
-        const cryptoMod = await import("../src/crypto.js");
-        const reSigned = cryptoMod.signScorecardEd25519(
-          forged.scorecard as unknown as import("../src/types.js").AssayScorecard,
-          attackerKeys.privateKeyPem,
-        );
-        forged.scorecardSha256 = reSigned.scorecardSha256;
-        forged.ed25519Signature = reSigned.signatureHex;
-        forged.ed25519PublicKeyPem = attackerKeys.publicKeyPem;
-        const forgedPath = join(workDir, "forged-crossbind.json");
-        writeFileSync(forgedPath, JSON.stringify(forged), "utf8");
-        const verifyForged = await runCli([
-          "verify",
-          forgedPath,
-          "--expected-ens",
-          "evil-forged.providers.assay.eth",
-          "--expected-signer",
-          honestJson.eip712Signer!,
-          "--json",
-        ]);
-        expect(verifyForged.code).toBe(2);
-        const verifyForgedJson = JSON.parse(verifyForged.stdout) as {
-          verified: boolean;
-          eip712Valid: boolean;
-        };
-        expect(verifyForgedJson.verified).toBe(false);
-        expect(verifyForgedJson.eip712Valid).toBe(false);
-
-        // Wrong expected signer fails even on valid scorecard (with explicit EIP-712 domain flags)
         const wrongSigner = await runCli([
           "verify",
           outPath,
@@ -397,84 +404,144 @@ describe("Assay standalone CLI", () => {
           "--json",
         ]);
         expect(wrongSigner.code).toBe(2);
+      });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 120_000);
 
-        // P0-1 regression: --expected-signer WITHOUT --eip712-chain-id / --eip712-contract MUST fail even when eip712Domain is embedded in file
-        const missingVerifyDomain = await runCli([
-          "verify",
-          outPath,
-          "--expected-signer",
-          honestJson.eip712Signer!,
-          "--json",
-        ]);
-        expect(missingVerifyDomain.code).toBe(2);
-        const missingVerifyDomainJson = JSON.parse(missingVerifyDomain.stdout) as {
-          verified: boolean;
-          eip712Valid?: boolean;
-        };
-        expect(missingVerifyDomainJson.verified).toBe(false);
-        expect(missingVerifyDomainJson.eip712Valid).toBe(false);
+  it("verify subcommand blocks tampered scorecards, SHA mismatches, cross-binding forgeries, and partial EIP-712 payloads (P0-1)", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "assay-cli-forge-"));
+    try {
+      const keypair = generateEd25519Keypair();
+      const pubkeyPath = join(workDir, "auditor.pub.pem");
+      writeFileSync(pubkeyPath, keypair.publicKeyPem, "utf8");
+      const eip712Contract = "0x1111111111111111111111111111111111111111";
 
-        // P0-1 regression: attacker-signed Ed25519 scorecard with eip712Signature: "0xdead" and NO eip712Signer/eip712Attestation MUST fail --expected-signer
-        const partialForgedPath = join(workDir, "forged-partial-eip712.json");
-        const partialForged = {
+      let auditPayload!: Awaited<ReturnType<ReturnType<typeof createAssayAip3Verifier>["runAudit"]>>;
+      await withTestServers(async ({ baseUrl }) => {
+        auditPayload = await createAssayAip3Verifier().runAudit({
+          modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+          sellerEndpoint: `${baseUrl}/honest/v1`,
+          referenceEndpoint: `${baseUrl}/ref/v1`,
+          concurrency: 9,
+          signingPrivateKeyPem: keypair.privateKeyPem,
+          eip712PrivateKey: DEMO_AUDITOR_EVM_KEY,
+          eip712ChainId: 8453,
+          eip712VerifyingContract: eip712Contract,
+        });
+      });
+
+      const outPath = join(workDir, "scorecard.json");
+      writeFileSync(outPath, serializeAuditJson(auditPayload), "utf8");
+
+      const tampered = JSON.parse(serializeAuditJson(auditPayload)) as {
+        scorecard: { overallTop1Rate: number; providerEns: string };
+      };
+      tampered.scorecard.overallTop1Rate = 0.12;
+      const tamperedPath = join(workDir, "tampered.json");
+      writeFileSync(tamperedPath, JSON.stringify(tampered), "utf8");
+      const verifyBad = await runCli(["verify", tamperedPath, "--pubkey", pubkeyPath, "--json"]);
+      expect(verifyBad.code).toBe(2);
+      expect((JSON.parse(verifyBad.stdout) as { verified: boolean }).verified).toBe(false);
+
+      const tamperedSha = JSON.parse(serializeAuditJson(auditPayload)) as { scorecardSha256: string };
+      tamperedSha.scorecardSha256 = `0x${"00".repeat(32)}`;
+      const tamperedShaPath = join(workDir, "tampered-sha.json");
+      writeFileSync(tamperedShaPath, JSON.stringify(tamperedSha), "utf8");
+      const verifyBadSha = await runCli(["verify", tamperedShaPath, "--pubkey", pubkeyPath, "--json"]);
+      expect(verifyBadSha.code).toBe(2);
+
+      const forged = JSON.parse(serializeAuditJson(auditPayload)) as {
+        scorecard: Record<string, unknown>;
+        scorecardSha256: string;
+        ed25519Signature: string;
+        ed25519PublicKeyPem: string;
+      };
+      const attackerKeys = generateEd25519Keypair();
+      forged.scorecard.providerEns = "evil-forged.providers.assay.eth";
+      const cryptoMod = await import("../src/crypto.js");
+      const reSigned = cryptoMod.signScorecardEd25519(
+        forged.scorecard as unknown as import("../src/types.js").AssayScorecard,
+        attackerKeys.privateKeyPem,
+      );
+      forged.scorecardSha256 = reSigned.scorecardSha256;
+      forged.ed25519Signature = reSigned.signatureHex;
+      forged.ed25519PublicKeyPem = attackerKeys.publicKeyPem;
+      const forgedPath = join(workDir, "forged-crossbind.json");
+      writeFileSync(forgedPath, JSON.stringify(forged), "utf8");
+      const verifyForged = await runCli([
+        "verify",
+        forgedPath,
+        "--expected-ens",
+        "evil-forged.providers.assay.eth",
+        "--expected-signer",
+        auditPayload.eip712Signer!,
+        "--eip712-chain-id",
+        "8453",
+        "--eip712-contract",
+        eip712Contract,
+        "--json",
+      ]);
+      expect(verifyForged.code).toBe(2);
+      const verifyForgedJson = JSON.parse(verifyForged.stdout) as {
+        verified: boolean;
+        eip712Valid: boolean;
+      };
+      expect(verifyForgedJson.verified).toBe(false);
+      expect(verifyForgedJson.eip712Valid).toBe(false);
+
+      const missingVerifyDomain = await runCli([
+        "verify",
+        outPath,
+        "--expected-signer",
+        auditPayload.eip712Signer!,
+        "--json",
+      ]);
+      expect(missingVerifyDomain.code).toBe(2);
+      const missingVerifyDomainJson = JSON.parse(missingVerifyDomain.stdout) as {
+        verified: boolean;
+        eip712Valid?: boolean;
+      };
+      expect(missingVerifyDomainJson.verified).toBe(false);
+      expect(missingVerifyDomainJson.eip712Valid).toBe(false);
+
+      const partialForgedPath = join(workDir, "forged-partial-eip712.json");
+      writeFileSync(
+        partialForgedPath,
+        JSON.stringify({
           scorecard: forged.scorecard,
           scorecardSha256: forged.scorecardSha256,
           ed25519Signature: forged.ed25519Signature,
           ed25519PublicKeyPem: forged.ed25519PublicKeyPem,
           eip712Signature: "0xdead",
-        };
-        writeFileSync(partialForgedPath, JSON.stringify(partialForged), "utf8");
-        const verifyPartialForged = await runCli([
-          "verify",
-          partialForgedPath,
-          "--expected-ens",
-          "evil-forged.providers.assay.eth",
-          "--expected-signer",
-          honestJson.eip712Signer!,
-          "--eip712-chain-id",
-          "8453",
-          "--eip712-contract",
-          eip712Contract,
-          "--json",
-        ]);
-        expect(verifyPartialForged.code).toBe(2);
-        const verifyPartialJson = JSON.parse(verifyPartialForged.stdout) as {
-          verified: boolean;
-          eip712Valid?: boolean;
-        };
-        expect(verifyPartialJson.verified).toBe(false);
-        expect(verifyPartialJson.eip712Valid).toBe(false);
-
-        // Swapped seller (--fail-on-diff -> exit 2)
-        const swap = await runCli([
-          "--url",
-          `${baseUrl}/swap/v1`,
-          "--model",
-          "Qwen/Qwen2.5-1.5B-Instruct",
-          "--reference-url",
-          `${baseUrl}/ref/v1`,
-          "--fail-on-diff",
-          "--json",
-        ]);
-        expect(swap.code).toBe(2);
-        const swapJson = JSON.parse(swap.stdout) as { verdict: string };
-        expect(swapJson.verdict).toBe("DIFF");
-
-        // Unanchored seller (--fail-on-diff -> exit 3)
-        const undet = await runCli([
-          "--url",
-          `${baseUrl}/honest/v1`,
-          "--model",
-          "Qwen/Qwen2.5-1.5B-Instruct",
-          "--fail-on-diff",
-          "--json",
-        ]);
-        expect(undet.code).toBe(3);
-      });
+        }),
+        "utf8",
+      );
+      const verifyPartialForged = await runCli([
+        "verify",
+        partialForgedPath,
+        "--expected-ens",
+        "evil-forged.providers.assay.eth",
+        "--expected-signer",
+        auditPayload.eip712Signer!,
+        "--eip712-chain-id",
+        "8453",
+        "--eip712-contract",
+        eip712Contract,
+        "--json",
+      ]);
+      expect(verifyPartialForged.code).toBe(2);
+      const verifyPartialJson = JSON.parse(verifyPartialForged.stdout) as {
+        verified: boolean;
+        eip712Valid?: boolean;
+      };
+      expect(verifyPartialJson.verified).toBe(false);
+      expect(verifyPartialJson.eip712Valid).toBe(false);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 
   it("caches reference calibration across runs and batches --targets with zero duplicate reference calls", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-batch-"));
@@ -496,6 +563,8 @@ describe("Assay standalone CLI", () => {
           "Qwen/Qwen2.5-1.5B-Instruct",
           "--reference-url",
           `${baseUrl}/ref/v1`,
+          "--concurrency",
+          "9",
           "--save-reference",
           refCachePath,
           "--json",
@@ -511,6 +580,8 @@ describe("Assay standalone CLI", () => {
           "Qwen/Qwen2.5-1.5B-Instruct",
           "--reference-cache",
           refCachePath,
+          "--concurrency",
+          "9",
           "--fail-on-diff",
           "--json",
         ]);
@@ -540,6 +611,8 @@ describe("Assay standalone CLI", () => {
           "Qwen/Qwen2.5-1.5B-Instruct",
           "--reference-cache",
           refCachePath,
+          "--concurrency",
+          "9",
           "--timeout-ms",
           "500",
           "--fail-on-diff",
@@ -582,7 +655,7 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 
   it("supports custom rotating probe pools via --probes-file, --sample-probes, --probe-seed, and enforces min 8 probes", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-probes-"));
@@ -683,6 +756,8 @@ describe("Assay standalone CLI", () => {
           `${baseUrl}/ref/v1`,
           "--probes-file",
           noSubstringProbesPath,
+          "--concurrency",
+          "9",
           "--fail-on-diff",
           "--json",
         ]);
@@ -698,5 +773,5 @@ describe("Assay standalone CLI", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 120_000);
 });

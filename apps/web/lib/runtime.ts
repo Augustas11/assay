@@ -355,11 +355,8 @@ export async function persistClearinghouseCas(
     try {
       await writeSnapshotToFile(serialized);
     } catch (err) {
-      if (liveReq) {
-        throw new Error(
-          `Failed to persist live state file: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      // KV is already committed atomically; log mirror write errors instead of rolling back committed sealed state.
+      console.error("[runtime] ASSAY_STATE_FILE mirror write failed after KV commit:", err);
     }
   }
   return nextVersion;

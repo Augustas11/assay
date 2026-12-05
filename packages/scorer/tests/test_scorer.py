@@ -241,3 +241,34 @@ def test_prefill_ts_python_parity_fixture():
 
     # Malformed / missing offsets return empty safely instead of crashing
     assert parse_completion_echo_logprobs({"tokens": ["a"], "token_logprobs": [-0.1]}, 0) == []
+
+    # Unicode code-point tie-break matches TS & handles >308-digit OverflowError ints safely
+    unicode_traces = parse_completion_echo_logprobs(
+        {
+            "tokens": ["😀", "ｘ"],
+            "text_offset": [0, 2],
+            "token_logprobs": [-0.5, -0.5],
+            "top_logprobs": [
+                {"😀": -0.5, "ｘ": -0.5},
+                {"😀": -0.5, "ｘ": -0.5},
+            ],
+        },
+        0,
+    )
+    assert len(unicode_traces) == 2
+    assert unicode_traces[0]["top1Token"] == "ｘ" and unicode_traces[0]["top1Match"] is False
+    assert unicode_traces[1]["top1Token"] == "ｘ" and unicode_traces[1]["top1Match"] is True
+
+    huge = 10**400
+    assert (
+        parse_completion_echo_logprobs(
+            {
+                "tokens": ["ok"],
+                "text_offset": [huge],
+                "token_logprobs": [huge],
+                "top_logprobs": [{"ok": huge}],
+            },
+            0,
+        )
+        == []
+    )

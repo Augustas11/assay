@@ -10,6 +10,16 @@ BackendKind = Literal["replay", "pytorch", "openai_vllm"]
 MAX_PREFILL_TOKENS_PER_PROBE = 64
 
 
+def _safe_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _round4_parity(val: float) -> float:
     if val == 0.0:
         return 0.0
@@ -43,39 +53,25 @@ def parse_completion_echo_logprobs(
     for idx in range(len(tokens)):
         if len(traces) >= max_tokens:
             break
-        off_raw = offsets[idx]
-        if (
-            isinstance(off_raw, bool)
-            or not isinstance(off_raw, (int, float))
-            or not math.isfinite(float(off_raw))
-            or float(off_raw) < prompt_prefix_length
-        ):
+        offset = _safe_finite_float(offsets[idx])
+        if offset is None or offset < prompt_prefix_length:
             continue
         chosen_raw = token_logprobs[idx] if idx < len(token_logprobs) else None
-        if (
-            chosen_raw is None
-            or isinstance(chosen_raw, bool)
-            or not isinstance(chosen_raw, (int, float))
-            or not math.isfinite(float(chosen_raw))
-        ):
+        chosen_lp = _safe_finite_float(chosen_raw)
+        if chosen_lp is None:
             continue
-        chosen_lp = float(chosen_raw)
         tok_raw = tokens[idx]
         tok_str = tok_raw if isinstance(tok_raw, str) else ("" if tok_raw is None else str(tok_raw))
 
         top_raw = top_logprobs[idx] if idx < len(top_logprobs) else None
         sorted_top: list[tuple[str, float]] = []
         if isinstance(top_raw, dict):
-            sorted_top = sorted(
-                (
-                    (k if isinstance(k, str) else str(k), float(v))
-                    for k, v in top_raw.items()
-                    if not isinstance(v, bool)
-                    and isinstance(v, (int, float))
-                    and math.isfinite(float(v))
-                ),
-                key=lambda kv: (-kv[1], kv[0]),
-            )
+            candidates: list[tuple[str, float]] = []
+            for k, v in top_raw.items():
+                fv = _safe_finite_float(v)
+                if fv is not None:
+                    candidates.append((k if isinstance(k, str) else str(k), fv))
+            sorted_top = sorted(candidates, key=lambda kv: (-kv[1], kv[0]))
 
         if sorted_top:
             top1_tok, top1_lp = sorted_top[0]

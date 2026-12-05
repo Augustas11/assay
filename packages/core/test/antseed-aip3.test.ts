@@ -1239,5 +1239,27 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
     expect(tokens![12]).toMatchObject({ token: "a", top1Token: "5", top1Match: false, margin: 0 });
     expect(tokens![13]).toMatchObject({ token: "w14", chosenLogprob: -0.1235, top1Logprob: -0.1235, top1Match: true, margin: 0.8 });
     expect(tokens![18]).toMatchObject({ token: "w20", top1Token: "w20", top1Match: true, margin: 0 });
+
+    // Unicode code-point tie-break: fullwidth U+FF58 sorts BEFORE emoji U+1F600 identically to Python
+    const unicodeRes = parseCompletionEchoLogprobs(
+      {
+        choices: [
+          {
+            logprobs: {
+              tokens: ["😀", "ｘ"],
+              text_offset: [0, 2],
+              token_logprobs: [-0.5, -0.5],
+              top_logprobs: [
+                { "😀": -0.5, "ｘ": -0.5 },
+                { "😀": -0.5, "ｘ": -0.5 },
+              ],
+            },
+          },
+        ],
+      },
+      0,
+    );
+    expect(unicodeRes?.[0]).toMatchObject({ token: "😀", top1Token: "ｘ", top1Match: false, margin: 0 });
+    expect(unicodeRes?.[1]).toMatchObject({ token: "ｘ", top1Token: "ｘ", top1Match: true, margin: 0 });
   });
 });
