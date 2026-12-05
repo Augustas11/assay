@@ -38,6 +38,7 @@ export const ASSAY_ARENA_ABI = parseAbi([
   "function governance() external view returns (address)",
   "function nextRoundId() external view returns (uint256)",
   "function claimableRewards(address auditor) external view returns (uint256)",
+  "function submissions(uint256 roundId, address auditor) external view returns (bool bonded, uint256 bondDeposited, bool submitted, uint8 verdict, bytes32 scorecardSha256, string toolTag, uint64 submittedAt, bool rewarded, bool slashed)",
   "function openRound(bytes32 targetCommitment, string claimedModelId, uint256 bondWei, uint64 durationSec) external payable returns (uint256 roundId)",
   "function postBondToEnter(uint256 roundId) external payable",
   "function submitVerdict(uint256 roundId, uint8 verdict, bytes32 scorecardSha256, string toolTag) external",
@@ -47,6 +48,8 @@ export const ASSAY_ARENA_ABI = parseAbi([
   "event RoundOpened(uint256 indexed roundId, bytes32 indexed targetCommitment, string claimedModelId, uint256 bondWei, uint256 bountyPoolWei, uint64 commitDeadline)",
   "event BondPosted(uint256 indexed roundId, address indexed auditor, uint256 bondWei)",
   "event VerdictSubmitted(uint256 indexed roundId, address indexed auditor, uint8 verdict, bytes32 scorecardSha256, string toolTag)",
+  "event RoundSettled(uint256 indexed roundId, uint8 groundTruthVerdict, string revealedTargetEns, uint256 winnerCount, uint256 slashedCount)",
+  "event RewardsClaimed(address indexed recipient, uint256 amountWei)",
 ]);
 
 export interface OnChainArenaRoundSummary {
@@ -144,7 +147,74 @@ export function encodeClaimRewardsCalldata(): `0x${string}` {
   });
 }
 
-/** Verify an on-chain `BondPosted` log in a confirmed EVM transaction receipt before unsealing an Arena endpoint. */
+function makeRpcClient(rpcUrl: string) {
+  return createPublicClient({
+    transport: http(rpcUrl, { timeout: 10_000 }),
+  });
+}
+
+async function fetchArenaReceiptAndLogs(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  txHash: `0x${string}`;
+}) {
+  const client = makeRpcClient(params.rpcUrl);
+  const receipt = await client.getTransactionReceipt({ hash: params.txHash });
+  if (receipt.status !== "success") {
+    return { ok: false as const, reason: "On-chain transaction reverted", receipt, client };
+  }
+  const arenaLower = params.arenaAddress.toLowerCase();
+  const decodedLogs: Array<{ eventName: string; args: Record<string, unknown> }> = [];
+  for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== arenaLower) continue;
+    try {
+      const decoded = decodeEventLog({
+        abi: ASSAY_ARENA_ABI,
+        data: log.data,
+        topics: log.topics,
+      });
+      decodedLogs.push({
+        eventName: decoded.eventName,
+        args: (decoded.args ?? {}) as Record<string, unknown>,
+      });
+    } catch {
+      // Ignore non-matching event logs
+    }
+  }
+  return { ok: true as const, receipt, decodedLogs, client };
+}
+
+/** Read current `governance()` address from `AssayArena`. */
+export async function readArenaGovernance(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+}): Promise<`0x${string}`> {
+  const client = makeRpcClient(params.rpcUrl);
+  return (await client.readContract({
+    address: params.arenaAddress,
+    abi: ASSAY_ARENA_ABI,
+    functionName: "governance",
+  })) as `0x${string}`;
+}
+
+/** Check on-chain whether `auditor` has posted a bond in `roundId`. */
+export async function isAuditorBondedOnChain(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  roundId: bigint;
+  auditor: `0x${string}`;
+}): Promise<boolean> {
+  const client = makeRpcClient(params.rpcUrl);
+  const sub = (await client.readContract({
+    address: params.arenaAddress,
+    abi: ASSAY_ARENA_ABI,
+    functionName: "submissions",
+    args: [params.roundId, params.auditor],
+  })) as readonly [boolean, ...unknown[]];
+  return Boolean(sub?.[0]);
+}
+
+/** Verify an on-chain `BondPosted` log in a confirmed EVM transaction receipt before recording bond entry. */
 export async function verifyArenaBondReceipt(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
@@ -157,54 +227,188 @@ export async function verifyArenaBondReceipt(params: {
   bondWei?: bigint;
   reason?: string;
 }> {
-  const client = createPublicClient({
-    transport: http(params.rpcUrl, { timeout: 10_000 }),
-  });
+  const fetched = await fetchArenaReceiptAndLogs(params);
+  if (!fetched.ok) return { verified: false, reason: fetched.reason };
 
-  const receipt = await client.getTransactionReceipt({ hash: params.txHash });
-  if (receipt.status !== "success") {
-    return { verified: false, reason: "On-chain transaction reverted" };
-  }
-
-  const arenaLower = params.arenaAddress.toLowerCase();
-  for (const log of receipt.logs) {
-    if (log.address.toLowerCase() !== arenaLower) continue;
-    try {
-      const decoded = decodeEventLog({
-        abi: ASSAY_ARENA_ABI,
-        data: log.data,
-        topics: log.topics,
-      });
-      if (decoded.eventName !== "BondPosted") continue;
-      const args = decoded.args as {
-        roundId: bigint;
-        auditor: `0x${string}`;
-        bondWei: bigint;
-      };
-      if (args.roundId !== params.roundId) continue;
-      if (
-        params.expectedAuditor &&
-        args.auditor.toLowerCase() !== params.expectedAuditor.toLowerCase()
-      ) {
-        return {
-          verified: false,
-          reason: `BondPosted auditor ${args.auditor} does not match expected ${params.expectedAuditor}`,
-        };
-      }
+  for (const log of fetched.decodedLogs) {
+    if (log.eventName !== "BondPosted") continue;
+    const args = log.args as { roundId: bigint; auditor: `0x${string}`; bondWei: bigint };
+    if (args.roundId !== params.roundId) continue;
+    if (
+      params.expectedAuditor &&
+      args.auditor.toLowerCase() !== params.expectedAuditor.toLowerCase()
+    ) {
       return {
-        verified: true,
-        auditor: args.auditor,
-        bondWei: args.bondWei,
+        verified: false,
+        reason: `BondPosted auditor ${args.auditor} does not match expected ${params.expectedAuditor}`,
       };
-    } catch {
-      // Ignore non-matching event logs
     }
+    return { verified: true, auditor: args.auditor, bondWei: args.bondWei };
   }
 
   return {
     verified: false,
     reason: `No BondPosted log for round #${params.roundId.toString()} in receipt`,
   };
+}
+
+/** Verify `RoundOpened` receipt and governance sender on-chain before storing sealed preimage. */
+export async function verifyArenaRoundOpenedReceipt(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  txHash: `0x${string}`;
+  requireGovernanceSender?: boolean;
+}): Promise<{
+  verified: boolean;
+  roundId?: bigint;
+  targetCommitment?: `0x${string}`;
+  claimedModelId?: string;
+  bondWei?: bigint;
+  bountyPoolWei?: bigint;
+  reason?: string;
+}> {
+  const fetched = await fetchArenaReceiptAndLogs(params);
+  if (!fetched.ok) return { verified: false, reason: fetched.reason };
+
+  if (params.requireGovernanceSender !== false) {
+    const gov = await readArenaGovernance(params);
+    if (fetched.receipt.from.toLowerCase() !== gov.toLowerCase()) {
+      return {
+        verified: false,
+        reason: `RoundOpened sender ${fetched.receipt.from} is not governance ${gov}`,
+      };
+    }
+  }
+
+  for (const log of fetched.decodedLogs) {
+    if (log.eventName !== "RoundOpened") continue;
+    const args = log.args as {
+      roundId: bigint;
+      targetCommitment: `0x${string}`;
+      claimedModelId: string;
+      bondWei: bigint;
+      bountyPoolWei: bigint;
+    };
+    return {
+      verified: true,
+      roundId: args.roundId,
+      targetCommitment: args.targetCommitment,
+      claimedModelId: args.claimedModelId,
+      bondWei: args.bondWei,
+      bountyPoolWei: args.bountyPoolWei,
+    };
+  }
+
+  return { verified: false, reason: "No RoundOpened log found in receipt" };
+}
+
+/** Verify `VerdictSubmitted` receipt on-chain for `roundId`. */
+export async function verifyArenaVerdictReceipt(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  txHash: `0x${string}`;
+  roundId: bigint;
+}): Promise<{
+  verified: boolean;
+  auditor?: `0x${string}`;
+  verdict?: number;
+  scorecardSha256?: `0x${string}`;
+  toolTag?: string;
+  reason?: string;
+}> {
+  const fetched = await fetchArenaReceiptAndLogs(params);
+  if (!fetched.ok) return { verified: false, reason: fetched.reason };
+
+  for (const log of fetched.decodedLogs) {
+    if (log.eventName !== "VerdictSubmitted") continue;
+    const args = log.args as {
+      roundId: bigint;
+      auditor: `0x${string}`;
+      verdict: number;
+      scorecardSha256: `0x${string}`;
+      toolTag: string;
+    };
+    if (args.roundId !== params.roundId) continue;
+    return {
+      verified: true,
+      auditor: args.auditor,
+      verdict: Number(args.verdict),
+      scorecardSha256: args.scorecardSha256,
+      toolTag: args.toolTag,
+    };
+  }
+
+  return {
+    verified: false,
+    reason: `No VerdictSubmitted log for round #${params.roundId.toString()} in receipt`,
+  };
+}
+
+/** Verify `RoundSettled` receipt and governance sender on-chain before finalizing round settlement in API. */
+export async function verifyArenaSettledReceipt(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  txHash: `0x${string}`;
+  roundId: bigint;
+}): Promise<{
+  verified: boolean;
+  groundTruthVerdict?: number;
+  revealedTargetEns?: string;
+  reason?: string;
+}> {
+  const fetched = await fetchArenaReceiptAndLogs(params);
+  if (!fetched.ok) return { verified: false, reason: fetched.reason };
+
+  const gov = await readArenaGovernance(params);
+  if (fetched.receipt.from.toLowerCase() !== gov.toLowerCase()) {
+    return {
+      verified: false,
+      reason: `RoundSettled sender ${fetched.receipt.from} is not governance ${gov}`,
+    };
+  }
+
+  for (const log of fetched.decodedLogs) {
+    if (log.eventName !== "RoundSettled") continue;
+    const args = log.args as {
+      roundId: bigint;
+      groundTruthVerdict: number;
+      revealedTargetEns: string;
+    };
+    if (args.roundId !== params.roundId) continue;
+    return {
+      verified: true,
+      groundTruthVerdict: Number(args.groundTruthVerdict),
+      revealedTargetEns: args.revealedTargetEns,
+    };
+  }
+
+  return {
+    verified: false,
+    reason: `No RoundSettled log for round #${params.roundId.toString()} in receipt`,
+  };
+}
+
+/** Verify `RewardsClaimed` receipt on-chain before recording claim txHash. */
+export async function verifyArenaClaimReceipt(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  txHash: `0x${string}`;
+}): Promise<{
+  verified: boolean;
+  recipient?: `0x${string}`;
+  amountWei?: bigint;
+  reason?: string;
+}> {
+  const fetched = await fetchArenaReceiptAndLogs(params);
+  if (!fetched.ok) return { verified: false, reason: fetched.reason };
+
+  for (const log of fetched.decodedLogs) {
+    if (log.eventName !== "RewardsClaimed") continue;
+    const args = log.args as { recipient: `0x${string}`; amountWei: bigint };
+    return { verified: true, recipient: args.recipient, amountWei: args.amountWei };
+  }
+
+  return { verified: false, reason: "No RewardsClaimed log found in receipt" };
 }
 
 /** Read the latest opened round directly from `AssayArena` on-chain via EVM JSON-RPC. */

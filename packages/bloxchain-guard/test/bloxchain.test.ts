@@ -15,8 +15,13 @@ import {
   encodeSubmitVerdictCalldata,
   evaluateWatchdogAction,
   getAssayBloxchainPolicy,
+  isAuditorBondedOnChain,
   readLiveArenaRoundFromChain,
   verifyArenaBondReceipt,
+  verifyArenaClaimReceipt,
+  verifyArenaRoundOpenedReceipt,
+  verifyArenaSettledReceipt,
+  verifyArenaVerdictReceipt,
 } from "../src/index.js";
 
 async function withMockRpc(
@@ -226,6 +231,161 @@ describe("@assay/bloxchain-guard", () => {
         expect(summary?.claimedModelId).toBe("Qwen/Qwen2.5-1.5B-Instruct");
         expect(summary?.bondEth).toBe("0.005");
         expect(summary?.bountyEth).toBe("0.01");
+      },
+    );
+  });
+
+  it("verifies RoundOpened, VerdictSubmitted, RoundSettled, RewardsClaimed receipts and on-chain bond status", async () => {
+    const arenaAddr = "0x1111111111111111111111111111111111111111" as const;
+    const govAddr = "0x3333333333333333333333333333333333333333" as const;
+    const auditorAddr = "0x2222222222222222222222222222222222222222" as const;
+    const commitment = `0x${"ab".repeat(32)}` as const;
+
+    const roundOpenedTopics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "RoundOpened",
+      args: { roundId: 1n, targetCommitment: commitment },
+    });
+    const roundOpenedData = encodeAbiParameters(
+      [{ type: "string" }, { type: "uint256" }, { type: "uint256" }, { type: "uint64" }],
+      ["Qwen/Qwen2.5-1.5B-Instruct", 5_000_000_000_000_000n, 10_000_000_000_000_000n, 1_800_000_000n],
+    );
+
+    const verdictTopics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "VerdictSubmitted",
+      args: { roundId: 1n, auditor: auditorAddr },
+    });
+    const verdictData = encodeAbiParameters(
+      [{ type: "uint8" }, { type: "bytes32" }, { type: "string" }],
+      [2, `0x${"ee".repeat(32)}`, "assay-prefill-cli"],
+    );
+
+    const settleTopics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "RoundSettled",
+      args: { roundId: 1n },
+    });
+    const settleData = encodeAbiParameters(
+      [{ type: "uint8" }, { type: "string" }, { type: "uint256" }, { type: "uint256" }],
+      [2, "host.providers.assay.eth", 1n, 0n],
+    );
+
+    const claimTopics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "RewardsClaimed",
+      args: { recipient: auditorAddr },
+    });
+    const claimData = encodeAbiParameters([{ type: "uint256" }], [15_000_000_000_000_000n]);
+
+    const govSelector = encodeFunctionData({ abi: ASSAY_ARENA_ABI, functionName: "governance" });
+    const subSelector = encodeFunctionData({
+      abi: ASSAY_ARENA_ABI,
+      functionName: "submissions",
+      args: [1n, auditorAddr],
+    }).slice(0, 10);
+
+    await withMockRpc(
+      (method, params) => {
+        if (method === "eth_call") {
+          const callObj = params[0] as { data?: string };
+          if (callObj.data?.startsWith(govSelector)) {
+            return encodeAbiParameters([{ type: "address" }], [govAddr]);
+          }
+          if (callObj.data?.startsWith(subSelector)) {
+            return encodeAbiParameters(
+              [
+                { type: "bool" },
+                { type: "uint256" },
+                { type: "bool" },
+                { type: "uint8" },
+                { type: "bytes32" },
+                { type: "string" },
+                { type: "uint64" },
+                { type: "bool" },
+                { type: "bool" },
+              ],
+              [true, 5_000_000_000_000_000n, false, 0, `0x${"00".repeat(32)}`, "", 0n, false, false],
+            );
+          }
+        }
+        if (method === "eth_getTransactionReceipt") {
+          const hash = params[0] as string;
+          if (hash.endsWith("01")) {
+            return {
+              status: "0x1",
+              from: govAddr,
+              logs: [{ address: arenaAddr, topics: roundOpenedTopics, data: roundOpenedData }],
+            };
+          }
+          if (hash.endsWith("02")) {
+            return {
+              status: "0x1",
+              from: auditorAddr,
+              logs: [{ address: arenaAddr, topics: verdictTopics, data: verdictData }],
+            };
+          }
+          if (hash.endsWith("03")) {
+            return {
+              status: "0x1",
+              from: govAddr,
+              logs: [{ address: arenaAddr, topics: settleTopics, data: settleData }],
+            };
+          }
+          if (hash.endsWith("04")) {
+            return {
+              status: "0x1",
+              from: auditorAddr,
+              logs: [{ address: arenaAddr, topics: claimTopics, data: claimData }],
+            };
+          }
+        }
+        return null;
+      },
+      async (rpcUrl) => {
+        const bonded = await isAuditorBondedOnChain({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          roundId: 1n,
+          auditor: auditorAddr,
+        });
+        expect(bonded).toBe(true);
+
+        const openRes = await verifyArenaRoundOpenedReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash: `0x${"00".repeat(31)}01`,
+        });
+        expect(openRes.verified).toBe(true);
+        expect(openRes.roundId).toBe(1n);
+        expect(openRes.targetCommitment).toBe(commitment);
+
+        const verdictRes = await verifyArenaVerdictReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash: `0x${"00".repeat(31)}02`,
+          roundId: 1n,
+        });
+        expect(verdictRes.verified).toBe(true);
+        expect(verdictRes.verdict).toBe(2);
+        expect(verdictRes.auditor?.toLowerCase()).toBe(auditorAddr.toLowerCase());
+
+        const settleRes = await verifyArenaSettledReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash: `0x${"00".repeat(31)}03`,
+          roundId: 1n,
+        });
+        expect(settleRes.verified).toBe(true);
+        expect(settleRes.groundTruthVerdict).toBe(2);
+
+        const claimRes = await verifyArenaClaimReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash: `0x${"00".repeat(31)}04`,
+        });
+        expect(claimRes.verified).toBe(true);
+        expect(claimRes.amountWei).toBe(15_000_000_000_000_000n);
       },
     );
   });
