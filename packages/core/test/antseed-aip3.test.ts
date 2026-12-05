@@ -9,6 +9,7 @@ import {
   computeTextAgreement,
   createAssayAip3Verifier,
   createDemoEvidenceBundles,
+  DEFAULT_LIVE_PROBES,
   DEMO_AUDITOR_EVM_KEY,
   generateEd25519Keypair,
   parseCompletionEchoLogprobs,
@@ -1261,5 +1262,234 @@ describe("@assay/core live verifier & AIP-3 adapter", () => {
     );
     expect(unicodeRes?.[0]).toMatchObject({ token: "😀", top1Token: "ｘ", top1Match: false, margin: 0 });
     expect(unicodeRes?.[1]).toMatchObject({ token: "ｘ", top1Token: "ｘ", top1Match: true, margin: 0 });
+  });
+
+  it("calibrates reference pass 2 with a distinct seed, preserves per-probe maxTokens >= 1536 in cache, and accepts org-stripped modelId", async () => {
+    const verifier = createAssayAip3Verifier();
+    const refSeeds: number[] = [];
+    const refMaxTokens: number[] = [];
+    const sellerMaxTokens: number[] = [];
+
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as {
+          messages?: Array<{ content?: string }>;
+          seed?: number;
+          max_tokens?: number;
+        };
+        if (typeof body.seed === "number") refSeeds.push(body.seed);
+        if (typeof body.max_tokens === "number") refMaxTokens.push(body.max_tokens);
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "glm-5.3-flash-uncensored",
+            }),
+          ),
+        );
+      },
+      async (refUrl) => {
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            const body = JSON.parse(rawBody) as {
+              messages?: Array<{ content?: string }>;
+              max_tokens?: number;
+            };
+            if (typeof body.max_tokens === "number") sellerMaxTokens.push(body.max_tokens);
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify(
+                makeOpenAiPayload(answer, 1.0, -0.05, {
+                  includeLogprobs: false,
+                  model: "zai-org/glm-5.3-flash-uncensored",
+                }),
+              ),
+            );
+          },
+          async (sellerUrl) => {
+            const liveRun = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              referenceModelId: "glm-5.3-flash-uncensored",
+              sellerEndpoint: sellerUrl,
+              referenceEndpoint: refUrl,
+              referenceMode: "differential",
+            });
+            expect(liveRun.verdict).toBe("SAME");
+            // 9 pass-1 ref calls + 9 pass-2 calibration ref calls -> pass-2 seeds differ from pass-1
+            expect(refSeeds).toHaveLength(18);
+            for (let i = 0; i < 9; i++) {
+              expect(refSeeds[i + 9]).not.toBe(refSeeds[i]);
+              expect(refMaxTokens[i]).toBeGreaterThanOrEqual(1536);
+              expect(liveRun.referenceCache?.probes[i]?.maxTokens).toBe(refMaxTokens[i]);
+            }
+
+            // Reusing saved referenceCache shares exact cached per-probe maxTokens and allows org-prefix variance
+            sellerMaxTokens.length = 0;
+            const cachedRun = await verifier.runAudit({
+              modelId: "zai-org/glm-5.3-flash-uncensored",
+              sellerEndpoint: sellerUrl,
+              referenceCache: liveRun.referenceCache,
+            });
+            expect(cachedRun.verdict).toBe("SAME");
+            expect(sellerMaxTokens).toEqual(refMaxTokens.slice(0, 9));
+          },
+        );
+      },
+    );
+  });
+
+  it("retries HTTP 502 transients, preserves partial probe results without awarding CONSISTENT, and retains up to 512-char error bodies", async () => {
+    const verifier = createAssayAip3Verifier();
+
+    // 1. Transient HTTP 502 recovers cleanly on retry
+    let saw502 = false;
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        if (!saw502 && (body.messages?.[0]?.content ?? "").includes("gcd")) {
+          saw502 = true;
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "temporary bad gateway" }));
+          return;
+        }
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeOpenAiPayload(answer, 1.0, -0.05, { includeLogprobs: false })));
+      },
+      async (flakyUrl) => {
+        const recovered = await verifier.runAudit({
+          modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+          sellerEndpoint: flakyUrl,
+          referenceEndpoint: flakyUrl,
+          maxRetries: 1,
+        });
+        expect(saw502).toBe(true);
+        expect(recovered.verdict).toBe("SAME");
+      },
+    );
+
+    // 2. Partial probe failure (1/9 HTTP 500) preserves 8 results and forces INSUFFICIENT_SAMPLES (never CONSISTENT)
+    await withHttpServer(
+      (_req, res, rawBody) => {
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeOpenAiPayload(answer, 1.0, -0.05, { includeLogprobs: false })));
+      },
+      async (refUrl) => {
+        let count = 0;
+        await withHttpServer(
+          (_req, res, rawBody) => {
+            count += 1;
+            if (count === 9) {
+              res.writeHead(500, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "probe 9 crashed" }));
+              return;
+            }
+            const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+            const answer = answerForPrompt(body.messages?.[0]?.content ?? "", "exact");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(makeOpenAiPayload(answer, 1.0, -0.05, { includeLogprobs: false })));
+          },
+          async (partialUrl) => {
+            const partialRes = await verifier.runAudit({
+              modelId: "Qwen/Qwen2.5-1.5B-Instruct",
+              sellerEndpoint: partialUrl,
+              referenceEndpoint: refUrl,
+              maxRetries: 0,
+            });
+            expect(partialRes.scorecard.verdict).toBe("INSUFFICIENT_SAMPLES");
+            expect(partialRes.verdict).toBe("UNDETERMINED");
+            expect(partialRes.diagnostics.failedProbes).toHaveLength(1);
+            expect(partialRes.diagnostics.probeSummaries).toHaveLength(9);
+            expect(partialRes.diagnostics.probeSummaries[8].failed).toBe(true);
+          },
+        );
+      },
+    );
+
+    // 3. Long (>160 char) JSON error body is preserved up to 512 chars
+    const longErr = `${"A".repeat(180)} Conflicting service selectors: quote_unavailable`;
+    await withHttpServer(
+      (_req, res) => {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: longErr }));
+      },
+      async (errUrl) => {
+        await expect(
+          verifier.runAudit({
+            modelId: "zai-org/glm-5.3-flash-uncensored",
+            sellerEndpoint: errUrl,
+            maxRetries: 0,
+          }),
+        ).rejects.toThrow(/quote_unavailable/);
+      },
+    );
+  });
+
+  it("auto-excludes <4-token fixed probes, sends custom headers, and tracks x-antseed-peer-id headers", async () => {
+    const verifier = createAssayAip3Verifier();
+    const customProbes = [
+      { id: "short-1", prompt: "200 + 15?", expectedSubstrings: ["215"] },
+      { id: "short-2", prompt: "20 * 20?", expectedSubstrings: ["400"] },
+      { id: "short-3", prompt: "1 + 2?", expectedSubstrings: ["3"] },
+      { id: "short-4", prompt: "40 + 7?", expectedSubstrings: ["47"] },
+      ...DEFAULT_LIVE_PROBES.slice(3),
+    ];
+
+    const seenPinHeaders: string[] = [];
+    let callNum = 0;
+
+    await withHttpServer(
+      (req, res, rawBody) => {
+        const pin = req.headers["x-antseed-pin"];
+        if (typeof pin === "string") seenPinHeaders.push(pin);
+        callNum += 1;
+        const body = JSON.parse(rawBody) as { messages?: Array<{ content?: string }> };
+        const prompt = body.messages?.[0]?.content ?? "";
+        const answer =
+          prompt === "200 + 15?"
+            ? "215"
+            : prompt === "20 * 20?"
+              ? "400"
+              : prompt === "1 + 2?"
+                ? "3"
+                : prompt === "40 + 7?"
+                  ? "47"
+                  : answerForPrompt(prompt, callNum <= 10 ? "exact" : "exact");
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "x-antseed-peer-id": callNum <= 10 ? "peer-1111" : "peer-ref",
+          "x-antseed-service": "glm-5.3-flash-uncensored",
+        });
+        res.end(
+          JSON.stringify(
+            makeOpenAiPayload(answer, 1.0, -0.05, {
+              includeLogprobs: false,
+              model: "zai-org/glm-5.3-flash-uncensored",
+            }),
+          ),
+        );
+      },
+      async (url) => {
+        const res = await verifier.runAudit({
+          modelId: "zai-org/glm-5.3-flash-uncensored",
+          sellerEndpoint: url,
+          referenceEndpoint: url,
+          referenceMode: "differential",
+          probes: customProbes,
+          headers: { "X-Antseed-Pin": "peer-1111" },
+        });
+        expect(seenPinHeaders).toHaveLength(10);
+        expect(res.diagnostics.observedPeerIds).toEqual(["peer-1111"]);
+        expect(res.diagnostics.observedServices).toEqual(["glm-5.3-flash-uncensored"]);
+        expect(
+          res.diagnostics.findings.some((f) => f.includes("Auto-excluded 4 short fixed-answer probe")),
+        ).toBe(true);
+      },
+    );
   });
 });

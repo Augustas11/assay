@@ -17,10 +17,20 @@ function serializeAuditJson(value: unknown): string {
   return JSON.stringify(value, (_key, item) => (typeof item === "bigint" ? item.toString() : item));
 }
 
-function runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+function runCli(
+  args: string[],
+  envOverrides?: Record<string, string | undefined>,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   const { NODE_USE_SYSTEM_CA: _dropSystemCa, ...childEnv } = process.env;
+  const mergedEnv: NodeJS.ProcessEnv = { ...childEnv };
+  if (envOverrides) {
+    for (const [k, v] of Object.entries(envOverrides)) {
+      if (v === undefined) delete mergedEnv[k];
+      else mergedEnv[k] = v;
+    }
+  }
   return new Promise((resolveRun) => {
-    execFile(CLI_PATH, args, { encoding: "utf8", env: childEnv }, (error, stdout, stderr) => {
+    execFile(CLI_PATH, args, { encoding: "utf8", env: mergedEnv }, (error, stdout, stderr) => {
       const code =
         typeof (error as { code?: number } | null)?.code === "number"
           ? (error as { code: number }).code
@@ -405,6 +415,14 @@ describe("Assay standalone CLI", () => {
           "--json",
         ]);
         expect(wrongSigner.code).toBe(2);
+        const wrongSignerJson = JSON.parse(wrongSigner.stdout) as {
+          verified: boolean;
+          trustPinned: boolean;
+          trustAnchorConfigured: boolean;
+        };
+        expect(wrongSignerJson.verified).toBe(false);
+        expect(wrongSignerJson.trustPinned).toBe(false);
+        expect(wrongSignerJson.trustAnchorConfigured).toBe(true);
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -770,6 +788,143 @@ describe("Assay standalone CLI", () => {
         expect(noSubParsed.verdict).toBe("SAME");
         expect(noSubParsed.scorecard.verdict).toBe("CONSISTENT");
         expect(noSubParsed.scorecard.capabilityProbePassed).toBe(true);
+      });
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("supports keygen, --header, per-target model/headers in --targets, --max-tokens, --eip712-key file/env, and single-run ok:true", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "assay-cli-ux-"));
+    try {
+      // 1. keygen subcommand writes <prefix>.pem + <prefix>.pub.pem and returns JSON
+      const prefix = join(workDir, "auditor-ed25519");
+      const keygenRes = await runCli(["keygen", "--out-prefix", prefix, "--json"]);
+      expect(keygenRes.code).toBe(0);
+      const keygenJson = JSON.parse(keygenRes.stdout) as {
+        ok: boolean;
+        privateKeyPath: string;
+        publicKeyPath: string;
+        privateKeyPem: string;
+        publicKeyPem: string;
+      };
+      expect(keygenJson.ok).toBe(true);
+      expect(readFileSync(`${prefix}.pem`, "utf8")).toBe(keygenJson.privateKeyPem);
+      expect(readFileSync(`${prefix}.pub.pem`, "utf8")).toBe(keygenJson.publicKeyPem);
+
+      // 2. --eip712-key from file path and ASSAY_EIP712_KEY env var + --header + --max-tokens + ok:true
+      const evmKeyPath = join(workDir, "evm.key");
+      writeFileSync(evmKeyPath, `${DEMO_AUDITOR_EVM_KEY}\n`, { encoding: "utf8", mode: 0o600 });
+      const eip712Contract = "0x1111111111111111111111111111111111111111";
+
+      await withTestServers(async ({ baseUrl }) => {
+        const fileKeyRun = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--header",
+          "X-Custom-Seller: seller-alpha",
+          "--max-tokens",
+          "1024",
+          "--concurrency",
+          "9",
+          "--signing-key",
+          `${prefix}.pem`,
+          "--eip712-key",
+          evmKeyPath,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
+          "--allow-public-probes",
+          "--json",
+        ]);
+        expect(fileKeyRun.code).toBe(0);
+        const fileKeyJson = JSON.parse(fileKeyRun.stdout) as {
+          ok: boolean;
+          verdict: string;
+          eip712Signature?: string;
+        };
+        expect(fileKeyJson.ok).toBe(true);
+        expect(fileKeyJson.verdict).toBe("SAME");
+        expect(fileKeyJson.eip712Signature).toMatch(/^0x/);
+
+        const envKeyRun = await runCli(
+          [
+            "--url",
+            `${baseUrl}/honest/v1`,
+            "--model",
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            "--reference-url",
+            `${baseUrl}/ref/v1`,
+            "--concurrency",
+            "9",
+            "--eip712-chain-id",
+            "8453",
+            "--eip712-contract",
+            eip712Contract,
+            "--allow-public-probes",
+            "--json",
+          ],
+          { ASSAY_EIP712_KEY: DEMO_AUDITOR_EVM_KEY },
+        );
+        expect(envKeyRun.code).toBe(0);
+        expect((JSON.parse(envKeyRun.stdout) as { eip712Signature?: string }).eip712Signature).toMatch(
+          /^0x/,
+        );
+
+        // 3. Batch --targets with per-target model + headers (and global --model omitted)
+        const targetsJsonPath = join(workDir, "targets-per-model.json");
+        writeFileSync(
+          targetsJsonPath,
+          JSON.stringify([
+            {
+              name: "seller-one",
+              url: `${baseUrl}/honest/v1`,
+              model: "Qwen/Qwen2.5-1.5B-Instruct",
+              headers: { "X-Pin-Seller": "one" },
+            },
+            {
+              name: "seller-two",
+              url: `${baseUrl}/swap/v1`,
+              model: "Qwen/Qwen2.5-1.5B-Instruct",
+              headers: { "X-Pin-Seller": "two" },
+            },
+          ]),
+          "utf8",
+        );
+        const perModelBatch = await runCli([
+          "--targets",
+          targetsJsonPath,
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--concurrency",
+          "9",
+          "--json",
+        ]);
+        expect(perModelBatch.code).toBe(0);
+        const perModelJson = JSON.parse(perModelBatch.stdout) as {
+          ok: boolean;
+          succeeded: number;
+          results: Array<{ ok: boolean; model: string; verdict: string }>;
+        };
+        expect(perModelJson.ok).toBe(true);
+        expect(perModelJson.succeeded).toBe(2);
+        expect(perModelJson.results.map((r) => r.verdict)).toEqual(["SAME", "DIFF"]);
+
+        // 4. Reject global --header alongside --targets
+        const blockedHeader = await runCli([
+          "--targets",
+          targetsJsonPath,
+          "--header",
+          "X-Leak: bad",
+          "--json",
+        ]);
+        expect(blockedHeader.code).toBe(1);
+        expect(JSON.parse(blockedHeader.stdout).code).toBe("INVALID_ARGS");
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });

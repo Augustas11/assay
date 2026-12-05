@@ -50,12 +50,14 @@ export interface ReferenceDifferentialCache {
   modelId: string;
   referenceEndpoint: string;
   createdAt: number;
+  auditSeed?: number;
   probes: Array<{
     sampleId: string;
     response: string;
     pass2Response?: string;
     reasoningPresent: boolean;
     capabilityProbePassed: boolean;
+    maxTokens?: number;
   }>;
   referenceSelfAgreement?: number;
   calibratedConsistentThreshold?: number;
@@ -68,6 +70,11 @@ export interface LiveProbeSampleSummary {
   capabilityPassed: boolean;
   observedModel?: string;
   reasoningPresent: boolean;
+  truncated?: boolean;
+  peerId?: string;
+  responseHeaders?: Record<string, string>;
+  failed?: boolean;
+  error?: string;
   targetPreview: string;
   referencePreview?: string;
   agreementScore?: number;
@@ -77,6 +84,8 @@ export interface LiveProbeSampleSummary {
 export interface LiveProbeDiagnostics {
   verificationMode: LiveVerificationMode;
   observedModels: string[];
+  observedPeerIds?: string[];
+  observedServices?: string[];
   modelIdStatus: ModelIdBindingStatus;
   targetReasoningTraces: number;
   referenceReasoningTraces?: number;
@@ -89,6 +98,7 @@ export interface LiveProbeDiagnostics {
   selfReportedLogprobsIgnored: boolean;
   auditSeed?: number;
   probeIds?: string[];
+  failedProbes?: Array<{ sampleId: string; error: string }>;
   probeSummaries: LiveProbeSampleSummary[];
   findings: string[];
 }
@@ -100,10 +110,13 @@ export interface Aip3VerifierContext {
   providerEns?: string;
   epoch?: number;
   apiKey?: string;
+  headers?: Record<string, string>;
   timeoutMs?: number;
+  maxTokens?: number;
   referenceEndpoint?: string;
   referenceModelId?: string;
   referenceApiKey?: string;
+  referenceHeaders?: Record<string, string>;
   referenceMode?: "auto" | "differential" | "prefill";
   referenceCache?: ReferenceDifferentialCache;
   calibrateReference?: boolean;
@@ -244,6 +257,7 @@ interface OpenAiChatResponse {
   model?: string;
   error?: { message?: string; type?: string; code?: string | number } | string;
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: string | null;
       reasoning_content?: string | null;
@@ -272,6 +286,8 @@ interface EndpointProbeOutcome {
   observedModel?: string;
   response: string;
   reasoningPresent: boolean;
+  truncated?: boolean;
+  responseHeaders?: Record<string, string>;
   capabilityProbePassed: boolean;
   hasLogprobs: boolean;
   rejectedParamHint?: "seed" | "logprobs";
@@ -446,7 +462,7 @@ function extractContentAndReasoning(message?: {
   content?: string | null;
   reasoning_content?: string | null;
   reasoning?: string | null;
-}): { response: string; reasoningPresent: boolean } {
+}): { response: string; reasoningPresent: boolean; usedReasoningFallback: boolean } {
   const rawContent = message?.content ?? "";
   const thinkMatches = Array.from(
     rawContent.matchAll(/<think>([\s\S]*?)<\/think>/gi),
@@ -479,6 +495,7 @@ function extractContentAndReasoning(message?: {
   return {
     response: cleanContent || combinedReasoning,
     reasoningPresent: combinedReasoning.length > 0,
+    usedReasoningFallback: !cleanContent && combinedReasoning.length > 0,
   };
 }
 
@@ -490,6 +507,93 @@ function formatApiErrorDetail(errField: unknown): string {
   }
   return String(errField);
 }
+
+const MAX_ERROR_BODY_CHARS = 512;
+
+function formatHttpErrorBody(rawBody: string, maxChars = MAX_ERROR_BODY_CHARS): string {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const detail = parsed.error ?? parsed.message ?? parsed.detail;
+    if (detail !== undefined) {
+      return formatApiErrorDetail(detail).slice(0, maxChars);
+    }
+  } catch {
+    // Non-JSON error body
+  }
+  return trimmed.slice(0, maxChars);
+}
+
+const SAFE_RESPONSE_IDENTITY_HEADERS = [
+  "x-antseed-peer-id",
+  "x-antseed-service",
+  "x-antseed-provider",
+  "x-antseed-request-id",
+  "x-provider",
+  "x-seller-id",
+] as const;
+
+function sanitizeHeaders(headers?: Record<string, string>): Record<string, string> {
+  if (!headers) return {};
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const key = rawKey.trim();
+    if (!key || /[\r\n:]/.test(key)) {
+      throw new Error(`Invalid HTTP header name '${rawKey}'`);
+    }
+    if (typeof rawVal !== "string" || /[\r\n]/.test(rawVal)) {
+      throw new Error(`Invalid HTTP header value for '${key}'`);
+    }
+    out[key] = rawVal;
+  }
+  return out;
+}
+
+function buildRequestHeaders(
+  apiKey?: string,
+  customHeaders?: Record<string, string>,
+): Record<string, string> {
+  const cleaned = sanitizeHeaders(customHeaders);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...cleaned,
+  };
+  const hasAuthHeader = Object.keys(cleaned).some((k) => k.toLowerCase() === "authorization");
+  if (apiKey && !hasAuthHeader) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+function extractIdentityResponseHeaders(res: Response): Record<string, string> | undefined {
+  const captured: Record<string, string> = {};
+  for (const name of SAFE_RESPONSE_IDENTITY_HEADERS) {
+    const val = res.headers.get(name)?.trim();
+    if (val) {
+      captured[name] = val;
+    }
+  }
+  return Object.keys(captured).length > 0 ? captured : undefined;
+}
+
+function isRetryableNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  const code =
+    (err as { cause?: { code?: string }; code?: string }).cause?.code ??
+    (err as { code?: string }).code;
+  return (
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ETIMEDOUT" ||
+    code === "UND_ERR_SOCKET" ||
+    code === "UND_ERR_CONNECT_TIMEOUT" ||
+    code === "EAI_AGAIN"
+  );
+}
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 function wrapNetworkError(err: unknown, meta: FetchContextMeta): Error {
   if (err instanceof Error) {
@@ -574,6 +678,12 @@ async function fetchWithRetry(
         signal: AbortSignal.timeout(meta.timeoutMs),
       });
     } catch (err) {
+      if (isRetryableNetworkError(err) && attempt < maxRetries) {
+        const delayMs = Math.min(5_000, 500 * 2 ** attempt);
+        attempt += 1;
+        await sleep(delayMs);
+        continue;
+      }
       throw wrapNetworkError(err, meta);
     }
     if (res.status >= 300 && res.status < 400) {
@@ -582,7 +692,7 @@ async function fetchWithRetry(
         `${meta.label} endpoint (${meta.url}) probe '${meta.probeId}' returned HTTP ${res.status}: Redirects are disallowed for security`,
       );
     }
-    if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
+    if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < maxRetries) {
       await res.body?.cancel().catch(() => {});
       const delayMs = parseRetryDelayMs(res, attempt);
       attempt += 1;
@@ -623,6 +733,7 @@ async function fetchChatProbe(
   probe: LiveProbePrompt,
   options: {
     apiKey?: string;
+    headers?: Record<string, string>;
     timeoutMs: number;
     maxRetries: number;
     requestSeed: boolean;
@@ -632,12 +743,7 @@ async function fetchChatProbe(
     phase: string;
   },
 ): Promise<EndpointProbeOutcome> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (options.apiKey) {
-    headers.Authorization = `Bearer ${options.apiKey}`;
-  }
+  const headers = buildRequestHeaders(options.apiKey, options.headers);
 
   const basePayload: Record<string, unknown> = {
     model: modelId,
@@ -693,11 +799,13 @@ async function fetchChatProbe(
     );
   }
 
+  const responseHeaders = extractIdentityResponseHeaders(res);
   const contentType = res.headers.get("content-type") ?? "";
   const rawBody = await readResponseTextWithCap(res);
   if (!res.ok) {
+    const formattedErr = formatHttpErrorBody(rawBody);
     throw new Error(
-      `${options.label} endpoint (${url}) probe '${probe.id}' returned HTTP ${res.status}${rawBody ? `: ${rawBody.slice(0, 160)}` : ""}`,
+      `${options.label} endpoint (${url}) probe '${probe.id}' returned HTTP ${res.status}${formattedErr ? `: ${formattedErr}` : ""}`,
     );
   }
 
@@ -706,13 +814,13 @@ async function fetchChatProbe(
     payload = JSON.parse(rawBody) as OpenAiChatResponse;
   } catch {
     throw new Error(
-      `${options.label} endpoint (${url}) probe '${probe.id}' returned non-JSON HTTP ${res.status} (${contentType || "unknown"}): ${rawBody.slice(0, 120)}`,
+      `${options.label} endpoint (${url}) probe '${probe.id}' returned non-JSON HTTP ${res.status} (${contentType || "unknown"}): ${rawBody.slice(0, MAX_ERROR_BODY_CHARS)}`,
     );
   }
 
   if (payload.error) {
     throw new Error(
-      `${options.label} endpoint (${url}) probe '${probe.id}' returned HTTP ${res.status} API error: ${formatApiErrorDetail(payload.error).slice(0, 160)}`,
+      `${options.label} endpoint (${url}) probe '${probe.id}' returned HTTP ${res.status} API error: ${formatApiErrorDetail(payload.error).slice(0, MAX_ERROR_BODY_CHARS)}`,
     );
   }
 
@@ -723,13 +831,14 @@ async function fetchChatProbe(
   }
 
   const choice = payload.choices[0];
-  const { response, reasoningPresent } = extractContentAndReasoning(choice?.message);
+  const { response, reasoningPresent, usedReasoningFallback } = extractContentAndReasoning(choice?.message);
   if (!response) {
     throw new Error(
       `${options.label} endpoint (${url}) probe '${probe.id}' returned an empty completion`,
     );
   }
 
+  const truncated = choice?.finish_reason === "length" || usedReasoningFallback;
   const capabilityProbePassed =
     matchesExpectedSubstring(response, probe.expectedSubstrings) &&
     !hasPaddingOrPromptCopy(probe.prompt, response);
@@ -742,6 +851,8 @@ async function fetchChatProbe(
     observedModel: payload.model?.trim() || undefined,
     response,
     reasoningPresent,
+    ...(truncated ? { truncated: true } : {}),
+    ...(responseHeaders ? { responseHeaders } : {}),
     capabilityProbePassed,
     hasLogprobs,
     rejectedParamHint,
@@ -869,18 +980,13 @@ async function scoreCompletionPrefillOnReference(
   probeId: string,
   prompt: string,
   targetResponse: string,
-  options: { apiKey?: string; timeoutMs: number; maxRetries: number },
+  options: { apiKey?: string; headers?: Record<string, string>; timeoutMs: number; maxRetries: number },
 ): Promise<{ tokens: TokenLogprob[] | null; failureReason?: string }> {
   if (!targetResponse.trim()) {
     return { tokens: null, failureReason: "Target response was empty." };
   }
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (options.apiKey) {
-    headers.Authorization = `Bearer ${options.apiKey}`;
-  }
+  const headers = buildRequestHeaders(options.apiKey, options.headers);
 
   const promptPrefix = `User: ${prompt}\nAssistant: `;
   const fullPrompt = `${promptPrefix}${targetResponse}`;
@@ -910,9 +1016,10 @@ async function scoreCompletionPrefillOnReference(
 
   if (!res.ok) {
     const errBody = await readResponseTextWithCap(res).catch(() => "");
+    const formatted = formatHttpErrorBody(errBody);
     return {
       tokens: null,
-      failureReason: `Reference /v1/completions returned HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`,
+      failureReason: `Reference /v1/completions returned HTTP ${res.status}${formatted ? `: ${formatted}` : ""}`,
     };
   }
 
@@ -938,7 +1045,7 @@ async function scoreCompletionPrefillOnReference(
   if (payload.error) {
     return {
       tokens: null,
-      failureReason: `Reference /v1/completions API error: ${formatApiErrorDetail(payload.error).slice(0, 120)}`,
+      failureReason: `Reference /v1/completions API error: ${formatApiErrorDetail(payload.error).slice(0, MAX_ERROR_BODY_CHARS)}`,
     };
   }
 
@@ -1153,6 +1260,189 @@ function buildDiagnosticsFindings(params: {
   return findings;
 }
 
+function stripModelOrgPrefix(modelId: string): string {
+  const trimmed = modelId.trim().toLowerCase();
+  const slashIdx = trimmed.lastIndexOf("/");
+  return slashIdx !== -1 ? trimmed.slice(slashIdx + 1) : trimmed;
+}
+
+function referenceModelMatches(
+  cacheModelId: string,
+  targetModelId: string,
+  referenceModelId?: string,
+): boolean {
+  const normCache = cacheModelId.trim().toLowerCase();
+  const normTarget = targetModelId.trim().toLowerCase();
+  if (normCache === normTarget) return true;
+  if (referenceModelId && normCache === referenceModelId.trim().toLowerCase()) {
+    return true;
+  }
+  const cacheBase = stripModelOrgPrefix(normCache);
+  const targetBase = stripModelOrgPrefix(normTarget);
+  return cacheBase.length > 0 && cacheBase === targetBase;
+}
+
+function normalizeExactText(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function computeReasoningParityStatus(
+  targetTraces: number,
+  refTraces: number,
+): ReasoningParityStatus {
+  if (targetTraces === refTraces) return "MATCH";
+  if (refTraces > 0 && targetTraces === 0) return "MISSING_ON_TARGET";
+  if (refTraces === 0 && targetTraces > 0) return "EXTRA_ON_TARGET";
+  return "PARTIAL_MISMATCH";
+}
+
+function selectDifferentialIndices(
+  probes: readonly LiveProbePrompt[],
+  refResponses: readonly string[],
+): { activeIndices: number[]; autoExcludedCount: number } {
+  const activeIndices: number[] = [];
+  let autoExcludedCount = 0;
+  for (let idx = 0; idx < probes.length; idx++) {
+    const flag = probes[idx].includeInDifferential;
+    if (flag === false) continue;
+    if (flag === undefined && tokenizeAgreement(refResponses[idx] ?? "").length < 4) {
+      autoExcludedCount += 1;
+      continue;
+    }
+    activeIndices.push(idx);
+  }
+  if (activeIndices.length > 0 || autoExcludedCount > 0) {
+    return { activeIndices, autoExcludedCount };
+  }
+  return { activeIndices: probes.map((_, idx) => idx), autoExcludedCount: 0 };
+}
+
+type SellerSlotResult =
+  | { ok: true; idx: number; outcome: EndpointProbeOutcome }
+  | { ok: false; idx: number; probe: LiveProbePrompt; error: string };
+
+interface RefBaselineEntry {
+  response: string;
+  pass2Response?: string;
+  reasoningPresent: boolean;
+  capabilityProbePassed: boolean;
+}
+
+function evaluateDifferentialComparison(params: {
+  probes: readonly LiveProbePrompt[];
+  targetSlots: readonly SellerSlotResult[];
+  probeSummaries: LiveProbeSampleSummary[];
+  refEntries: readonly RefBaselineEntry[];
+  activeIndices: readonly number[];
+  modelIdStatus: ModelIdBindingStatus;
+  targetCapabilityPassed: boolean;
+  referenceSelfAgreement?: number;
+  calibratedConsistentThreshold: number;
+  calibratedSwapThreshold: number;
+  hasFailedProbes: boolean;
+}): {
+  referenceReasoningTraces: number;
+  comparedTargetReasoningTraces: number;
+  reasoningParity: ReasoningParityStatus;
+  referenceAgreementRate: number;
+  exactMatchRate: number;
+  verdictOverride: AuditVerdict;
+} {
+  const succeededSlots = params.targetSlots.filter(
+    (s): s is Extract<SellerSlotResult, { ok: true }> => s.ok,
+  );
+  const comparedTargetReasoningTraces = succeededSlots.filter(
+    (s) => s.outcome.reasoningPresent,
+  ).length;
+  const referenceReasoningTraces = succeededSlots.filter(
+    (s) => params.refEntries[s.idx]?.reasoningPresent,
+  ).length;
+  const reasoningParity = computeReasoningParityStatus(
+    comparedTargetReasoningTraces,
+    referenceReasoningTraces,
+  );
+
+  const agreementsByIdx = new Map<number, number>();
+  for (let idx = 0; idx < params.probes.length; idx++) {
+    const refEntry = params.refEntries[idx];
+    params.probeSummaries[idx].referencePreview = previewText(refEntry.response);
+    const slot = params.targetSlots[idx];
+    if (!slot.ok) continue;
+    const s1 = computeTextAgreement(refEntry.response, slot.outcome.response);
+    const s2 = refEntry.pass2Response
+      ? computeTextAgreement(refEntry.pass2Response, slot.outcome.response)
+      : 0;
+    const score = Math.max(s1, s2);
+    params.probeSummaries[idx].agreementScore = score;
+    agreementsByIdx.set(idx, score);
+  }
+
+  const targetActiveIndices = params.activeIndices.filter((idx) => params.targetSlots[idx]?.ok);
+  const diffAgreements = targetActiveIndices.map((idx) => agreementsByIdx.get(idx) ?? 0);
+  const exactCount = targetActiveIndices.filter((idx) => {
+    const slot = params.targetSlots[idx];
+    if (!slot.ok) return false;
+    const a = normalizeExactText(slot.outcome.response);
+    if (!a) return false;
+    const b1 = normalizeExactText(params.refEntries[idx].response);
+    const b2 = normalizeExactText(params.refEntries[idx].pass2Response ?? "");
+    return a === b1 || (b2.length > 0 && a === b2);
+  }).length;
+
+  const referenceAgreementRate =
+    diffAgreements.length > 0
+      ? Number((diffAgreements.reduce((sum, s) => sum + s, 0) / diffAgreements.length).toFixed(6))
+      : 0;
+  const exactMatchRate =
+    targetActiveIndices.length > 0
+      ? Number((exactCount / targetActiveIndices.length).toFixed(6))
+      : 0;
+
+  const refCapPassed = params.refEntries.every((p) => p.capabilityProbePassed);
+  let verdictOverride: AuditVerdict;
+  if (
+    params.modelIdStatus === "VARIANT_MISMATCH" ||
+    (refCapPassed && !params.targetCapabilityPassed) ||
+    !params.targetCapabilityPassed
+  ) {
+    verdictOverride = "MODEL_SWAP";
+  } else if (
+    params.probes.length < MIN_DIFFERENTIAL_PROBES ||
+    params.activeIndices.length < MIN_OPEN_ENDED_DIFFERENTIAL_PROBES ||
+    targetActiveIndices.length === 0
+  ) {
+    verdictOverride = "INSUFFICIENT_SAMPLES";
+  } else if (
+    typeof params.referenceSelfAgreement === "number" &&
+    params.referenceSelfAgreement < MIN_REFERENCE_SELF_AGREEMENT
+  ) {
+    verdictOverride = "INSUFFICIENT_SAMPLES";
+  } else if (referenceAgreementRate < params.calibratedSwapThreshold) {
+    verdictOverride = "MODEL_SWAP";
+  } else if (params.hasFailedProbes) {
+    verdictOverride =
+      referenceAgreementRate < params.calibratedConsistentThreshold ||
+      reasoningParity === "MISSING_ON_TARGET"
+        ? "QUANT_DRIFT"
+        : "INSUFFICIENT_SAMPLES";
+  } else if (referenceAgreementRate < params.calibratedConsistentThreshold) {
+    verdictOverride = "QUANT_DRIFT";
+  } else if (reasoningParity === "MISSING_ON_TARGET") {
+    verdictOverride = "QUANT_DRIFT";
+  } else {
+    verdictOverride = "CONSISTENT";
+  }
+
+  return {
+    referenceReasoningTraces,
+    comparedTargetReasoningTraces,
+    reasoningParity,
+    referenceAgreementRate,
+    exactMatchRate,
+    verdictOverride,
+  };
+}
+
 /**
  * Probe any live AntSeed or OpenAI-compatible endpoint sequentially, verify response
  * metadata & capability correctness, optionally anchor against a trusted reference
@@ -1168,7 +1458,9 @@ export async function probeOpenAiCompatibleEndpoint(
     ctx.providerEns?.trim() || "live-seller.providers.assay.eth";
   const timeoutMs = ctx.timeoutMs ?? 30_000;
   const concurrency = ctx.concurrency ?? 1;
-  const maxRetries = ctx.maxRetries ?? 2;
+  const maxRetries = ctx.maxRetries ?? 3;
+  const sellerHeaders = sanitizeHeaders(ctx.headers);
+  const referenceHeaders = sanitizeHeaders(ctx.referenceHeaders);
   const activeProbes =
     ctx.probes && ctx.probes.length > 0 ? ctx.probes : DEFAULT_LIVE_PROBES;
   const auditSeed =
@@ -1177,28 +1469,89 @@ export async function probeOpenAiCompatibleEndpoint(
       : randomInt(1, 2_147_483_647);
   const probeIds = activeProbes.map((p) => p.id);
 
+  let matchedCached: ReferenceDifferentialCache["probes"] | undefined;
+  if (ctx.referenceCache) {
+    if (
+      !referenceModelMatches(
+        ctx.referenceCache.modelId,
+        ctx.modelId,
+        ctx.referenceModelId,
+      )
+    ) {
+      throw new Error(
+        `Reference cache modelId '${ctx.referenceCache.modelId}' does not match target modelId '${ctx.modelId}'`,
+      );
+    }
+    const cachedById = new Map(
+      ctx.referenceCache.probes.map((p) => [p.sampleId, p]),
+    );
+    matchedCached = activeProbes.map((probe) => {
+      const entry = cachedById.get(probe.id);
+      if (!entry) {
+        throw new Error(`Reference cache is missing probe '${probe.id}'`);
+      }
+      return entry;
+    });
+  }
+
+  const baseMaxTokens =
+    typeof ctx.maxTokens === "number" && Number.isInteger(ctx.maxTokens)
+      ? Math.min(16_384, Math.max(64, ctx.maxTokens))
+      : 1536;
+  const probeMaxTokensList = activeProbes.map((_probe, idx) => {
+    const cachedMax = matchedCached?.[idx]?.maxTokens;
+    return typeof cachedMax === "number" && Number.isInteger(cachedMax) && cachedMax > 0
+      ? cachedMax
+      : baseMaxTokens + ((Math.abs(auditSeed) + idx * 37) % 512);
+  });
+
   let rejectedParamHint: "seed" | "logprobs" | undefined;
   let disableOptionalParams = false;
-  const targetOutcomes = await runWithConcurrency(
+  const targetSlots = await runWithConcurrency<LiveProbePrompt, SellerSlotResult>(
     activeProbes,
     concurrency,
     async (probe, idx) => {
-      const outcome = await fetchChatProbe(sellerUrl, ctx.modelId, probe, {
-        apiKey: ctx.apiKey,
-        timeoutMs,
-        maxRetries,
-        requestSeed: !disableOptionalParams,
-        seed: auditSeed + idx,
-        maxTokens: 384 + ((Math.abs(auditSeed) + idx * 37) % 256),
-        label: "Seller",
-        phase: "target-chat",
-      });
-      if (outcome.rejectedParamHint) {
-        rejectedParamHint = outcome.rejectedParamHint;
-        disableOptionalParams = true;
+      try {
+        const outcome = await fetchChatProbe(sellerUrl, ctx.modelId, probe, {
+          apiKey: ctx.apiKey,
+          headers: sellerHeaders,
+          timeoutMs,
+          maxRetries,
+          requestSeed: !disableOptionalParams,
+          seed: auditSeed + idx,
+          maxTokens: probeMaxTokensList[idx],
+          label: "Seller",
+          phase: "target-chat",
+        });
+        if (outcome.rejectedParamHint) {
+          rejectedParamHint = outcome.rejectedParamHint;
+          disableOptionalParams = true;
+        }
+        return { ok: true, idx, outcome };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { ok: false, idx, probe, error: message };
       }
-      return outcome;
     },
+  );
+
+  const succeededSlots = targetSlots.filter(
+    (slot): slot is Extract<SellerSlotResult, { ok: true }> => slot.ok,
+  );
+  const failedSlots = targetSlots.filter(
+    (slot): slot is Extract<SellerSlotResult, { ok: false }> => !slot.ok,
+  );
+  if (succeededSlots.length === 0) {
+    throw new Error(failedSlots[0]?.error ?? "All seller probes failed");
+  }
+
+  const failedProbes = failedSlots.map((slot) => ({
+    sampleId: slot.probe.id,
+    error: slot.error,
+  }));
+  const targetOutcomes = succeededSlots.map((slot) => slot.outcome);
+  const truncatedProbeIds = new Set<string>(
+    targetOutcomes.filter((o) => o.truncated).map((o) => o.probe.id),
   );
 
   const logprobsSupported = targetOutcomes.some((o) => o.hasLogprobs);
@@ -1209,8 +1562,22 @@ export async function probeOpenAiCompatibleEndpoint(
         .filter((m): m is string => Boolean(m)),
     ),
   );
+  const observedPeerIds = Array.from(
+    new Set(
+      targetOutcomes
+        .map((o) => o.responseHeaders?.["x-antseed-peer-id"])
+        .filter((v): v is string => Boolean(v)),
+    ),
+  );
+  const observedServices = Array.from(
+    new Set(
+      targetOutcomes
+        .map((o) => o.responseHeaders?.["x-antseed-service"])
+        .filter((v): v is string => Boolean(v)),
+    ),
+  );
   const modelIdStatus = summarizeModelIdStatus(ctx.modelId, observedModels);
-  const targetReasoningTraces = targetOutcomes.filter(
+  let targetReasoningTraces = targetOutcomes.filter(
     (o) => o.reasoningPresent,
   ).length;
   const targetCapabilityPassed = targetOutcomes.every(
@@ -1229,14 +1596,35 @@ export async function probeOpenAiCompatibleEndpoint(
   let usedReferenceCache = false;
   let builtReferenceCache: ReferenceDifferentialCache | undefined;
   let referenceHashSha256: string | undefined;
+  let autoExcludedShortProbes = 0;
+  let openEndedDifferentialCount = activeProbes.filter(
+    (p) => p.includeInDifferential !== false,
+  ).length;
 
-  const probeSummaries: LiveProbeSampleSummary[] = targetOutcomes.map((o) => ({
-    sampleId: o.probe.id,
-    capabilityPassed: o.capabilityProbePassed,
-    observedModel: o.observedModel,
-    reasoningPresent: o.reasoningPresent,
-    targetPreview: previewText(o.response),
-  }));
+  const probeSummaries: LiveProbeSampleSummary[] = targetSlots.map((slot) => {
+    if (!slot.ok) {
+      return {
+        sampleId: slot.probe.id,
+        capabilityPassed: false,
+        reasoningPresent: false,
+        failed: true,
+        error: slot.error,
+        targetPreview: "",
+      };
+    }
+    const o = slot.outcome;
+    const peerId = o.responseHeaders?.["x-antseed-peer-id"];
+    return {
+      sampleId: o.probe.id,
+      capabilityPassed: o.capabilityProbePassed,
+      observedModel: o.observedModel,
+      reasoningPresent: o.reasoningPresent,
+      ...(o.truncated ? { truncated: true } : {}),
+      ...(peerId ? { peerId } : {}),
+      ...(o.responseHeaders ? { responseHeaders: o.responseHeaders } : {}),
+      targetPreview: previewText(o.response),
+    };
+  });
 
   let samples: SampleTrace[] = targetOutcomes.map((o) => ({
     sampleId: o.probe.id,
@@ -1250,47 +1638,18 @@ export async function probeOpenAiCompatibleEndpoint(
   let differentialVerdictOverride: AuditVerdict | null = null;
   let referenceMinTokens = 6;
 
-  if (ctx.referenceCache) {
-    if (
-      ctx.referenceCache.modelId.trim().toLowerCase() !==
-      ctx.modelId.trim().toLowerCase()
-    ) {
-      throw new Error(
-        `Reference cache modelId '${ctx.referenceCache.modelId}' does not match target modelId '${ctx.modelId}'`,
-      );
-    }
+  if (ctx.referenceCache && matchedCached) {
     usedReferenceCache = true;
     verificationMode = "REFERENCE_DIFFERENTIAL";
     referenceHashSha256 = sha256Hex(canonicalizeJson(ctx.referenceCache));
-    const cachedById = new Map(
-      ctx.referenceCache.probes.map((p) => [p.sampleId, p]),
+
+    const selection = selectDifferentialIndices(
+      activeProbes,
+      matchedCached.map((p) => p.response),
     );
-    const matchedCached = activeProbes.map((probe) => {
-      const entry = cachedById.get(probe.id);
-      if (!entry) {
-        throw new Error(`Reference cache is missing probe '${probe.id}'`);
-      }
-      return entry;
-    });
-
-    referenceReasoningTraces = matchedCached.filter((p) => p.reasoningPresent).length;
-    if (targetReasoningTraces === referenceReasoningTraces) {
-      reasoningParity = "MATCH";
-    } else if (referenceReasoningTraces > 0 && targetReasoningTraces === 0) {
-      reasoningParity = "MISSING_ON_TARGET";
-    } else if (referenceReasoningTraces === 0 && targetReasoningTraces > 0) {
-      reasoningParity = "EXTRA_ON_TARGET";
-    } else {
-      reasoningParity = "PARTIAL_MISMATCH";
-    }
-
-    const differentialIndices = activeProbes.map((p, idx) =>
-      p.includeInDifferential !== false ? idx : -1,
-    ).filter((idx) => idx >= 0);
-    const activeIndices =
-      differentialIndices.length > 0
-        ? differentialIndices
-        : activeProbes.map((_, idx) => idx);
+    const activeIndices = selection.activeIndices;
+    autoExcludedShortProbes = selection.autoExcludedCount;
+    openEndedDifferentialCount = activeIndices.length;
 
     const allHavePass2 = matchedCached.every(
       (p) => typeof p.pass2Response === "string",
@@ -1306,16 +1665,19 @@ export async function probeOpenAiCompatibleEndpoint(
     if (allHavePass2) {
       const selfScores = activeIndices.map((idx) =>
         computeTextAgreement(
-          matchedCached[idx].response,
-          matchedCached[idx].pass2Response!,
+          matchedCached![idx].response,
+          matchedCached![idx].pass2Response!,
         ),
       );
-      referenceSelfAgreement = Number(
-        (
-          selfScores.reduce((sum, score) => sum + score, 0) /
-          selfScores.length
-        ).toFixed(6),
-      );
+      referenceSelfAgreement =
+        selfScores.length > 0
+          ? Number(
+              (
+                selfScores.reduce((sum, score) => sum + score, 0) /
+                selfScores.length
+              ).toFixed(6),
+            )
+          : 1;
     } else if (
       typeof ctx.referenceCache.referenceSelfAgreement === "number" &&
       Number.isFinite(ctx.referenceCache.referenceSelfAgreement) &&
@@ -1334,69 +1696,25 @@ export async function probeOpenAiCompatibleEndpoint(
     calibratedConsistentThreshold = defaultThresholds.consistentThreshold;
     calibratedSwapThreshold = defaultThresholds.swapThreshold;
 
-    const agreements = targetOutcomes.map((targetOut, idx) => {
-      const refEntry = matchedCached[idx];
-      const s1 = computeTextAgreement(refEntry.response, targetOut.response);
-      const s2 = refEntry.pass2Response
-        ? computeTextAgreement(refEntry.pass2Response, targetOut.response)
-        : 0;
-      const score = Math.max(s1, s2);
-      probeSummaries[idx].referencePreview = previewText(refEntry.response);
-      probeSummaries[idx].agreementScore = score;
-      return score;
+    const evaluated = evaluateDifferentialComparison({
+      probes: activeProbes,
+      targetSlots,
+      probeSummaries,
+      refEntries: matchedCached,
+      activeIndices,
+      modelIdStatus,
+      targetCapabilityPassed,
+      referenceSelfAgreement,
+      calibratedConsistentThreshold,
+      calibratedSwapThreshold,
+      hasFailedProbes: failedProbes.length > 0,
     });
-
-    const diffAgreements = activeIndices.map((idx) => agreements[idx]);
-    const exactCount = activeIndices.filter((idx) => {
-      const a = targetOutcomes[idx].response
-        .trim()
-        .replace(/\s+/g, " ")
-        .toLowerCase();
-      if (!a) return false;
-      const b1 = matchedCached[idx].response
-        .trim()
-        .replace(/\s+/g, " ")
-        .toLowerCase();
-      const b2 = (matchedCached[idx].pass2Response ?? "")
-        .trim()
-        .replace(/\s+/g, " ")
-        .toLowerCase();
-      return a === b1 || (b2.length > 0 && a === b2);
-    }).length;
-
-    referenceAgreementRate = Number(
-      (
-        diffAgreements.reduce((sum, s) => sum + s, 0) / diffAgreements.length
-      ).toFixed(6),
-    );
-    exactMatchRate = Number((exactCount / activeIndices.length).toFixed(6));
-
-    const refCapPassed = matchedCached.every((p) => p.capabilityProbePassed);
-    if (
-      modelIdStatus === "VARIANT_MISMATCH" ||
-      (refCapPassed && !targetCapabilityPassed) ||
-      !targetCapabilityPassed
-    ) {
-      differentialVerdictOverride = "MODEL_SWAP";
-    } else if (
-      activeProbes.length < MIN_DIFFERENTIAL_PROBES ||
-      activeIndices.length < MIN_OPEN_ENDED_DIFFERENTIAL_PROBES
-    ) {
-      differentialVerdictOverride = "INSUFFICIENT_SAMPLES";
-    } else if (
-      typeof referenceSelfAgreement === "number" &&
-      referenceSelfAgreement < MIN_REFERENCE_SELF_AGREEMENT
-    ) {
-      differentialVerdictOverride = "INSUFFICIENT_SAMPLES";
-    } else if (referenceAgreementRate < calibratedSwapThreshold) {
-      differentialVerdictOverride = "MODEL_SWAP";
-    } else if (referenceAgreementRate < calibratedConsistentThreshold) {
-      differentialVerdictOverride = "QUANT_DRIFT";
-    } else if (reasoningParity === "MISSING_ON_TARGET") {
-      differentialVerdictOverride = "QUANT_DRIFT";
-    } else {
-      differentialVerdictOverride = "CONSISTENT";
-    }
+    referenceReasoningTraces = evaluated.referenceReasoningTraces;
+    targetReasoningTraces = evaluated.comparedTargetReasoningTraces;
+    reasoningParity = evaluated.reasoningParity;
+    referenceAgreementRate = evaluated.referenceAgreementRate;
+    exactMatchRate = evaluated.exactMatchRate;
+    differentialVerdictOverride = evaluated.verdictOverride;
     referenceMinTokens = 0;
   } else if (ctx.referenceEndpoint?.trim()) {
     const refEndpoint = ctx.referenceEndpoint.trim();
@@ -1418,7 +1736,12 @@ export async function probeOpenAiCompatibleEndpoint(
         targetOutcomes[0].probe.id,
         targetOutcomes[0].probe.prompt,
         targetOutcomes[0].response,
-        { apiKey: ctx.referenceApiKey, timeoutMs, maxRetries },
+        {
+          apiKey: ctx.referenceApiKey,
+          headers: referenceHeaders,
+          timeoutMs,
+          maxRetries,
+        },
       );
 
       if (firstResult.tokens && firstResult.tokens.length > 0) {
@@ -1432,7 +1755,12 @@ export async function probeOpenAiCompatibleEndpoint(
               o.probe.id,
               o.probe.prompt,
               o.response,
-              { apiKey: ctx.referenceApiKey, timeoutMs, maxRetries },
+              {
+                apiKey: ctx.referenceApiKey,
+                headers: referenceHeaders,
+                timeoutMs,
+                maxRetries,
+              },
             ),
         );
         const allTokens = [firstResult.tokens, ...restResults.map((r) => r.tokens)];
@@ -1470,42 +1798,39 @@ export async function probeOpenAiCompatibleEndpoint(
     ) {
       verificationMode = "REFERENCE_DIFFERENTIAL";
       const refChatUrl = normalizeChatCompletionsUrl(refEndpoint);
+      let refDisableOptionalParams = false;
       const refOutcomes = await runWithConcurrency(
         activeProbes,
         concurrency,
-        (probe, idx) =>
-          fetchChatProbe(refChatUrl, refModelId, probe, {
+        async (probe, idx) => {
+          const outcome = await fetchChatProbe(refChatUrl, refModelId, probe, {
             apiKey: ctx.referenceApiKey,
+            headers: referenceHeaders,
             timeoutMs,
             maxRetries,
-            requestSeed: false,
+            requestSeed: !refDisableOptionalParams,
             seed: auditSeed + idx,
-            maxTokens: 384 + ((Math.abs(auditSeed) + idx * 37) % 256),
+            maxTokens: probeMaxTokensList[idx],
             label: "Reference",
             phase: "reference-pass-1",
-          }),
+          });
+          if (outcome.rejectedParamHint) {
+            refDisableOptionalParams = true;
+          }
+          return outcome;
+        },
       );
-
-      referenceReasoningTraces = refOutcomes.filter(
-        (o) => o.reasoningPresent,
-      ).length;
-      if (targetReasoningTraces === referenceReasoningTraces) {
-        reasoningParity = "MATCH";
-      } else if (referenceReasoningTraces > 0 && targetReasoningTraces === 0) {
-        reasoningParity = "MISSING_ON_TARGET";
-      } else if (referenceReasoningTraces === 0 && targetReasoningTraces > 0) {
-        reasoningParity = "EXTRA_ON_TARGET";
-      } else {
-        reasoningParity = "PARTIAL_MISMATCH";
+      for (const o of refOutcomes) {
+        if (o.truncated) truncatedProbeIds.add(o.probe.id);
       }
 
-      const differentialIndices = activeProbes.map((p, idx) =>
-        p.includeInDifferential !== false ? idx : -1,
-      ).filter((idx) => idx >= 0);
-      const activeIndices =
-        differentialIndices.length > 0
-          ? differentialIndices
-          : activeProbes.map((_, idx) => idx);
+      const selection = selectDifferentialIndices(
+        activeProbes,
+        refOutcomes.map((o) => o.response),
+      );
+      const activeIndices = selection.activeIndices;
+      autoExcludedShortProbes = selection.autoExcludedCount;
+      openEndedDifferentialCount = activeIndices.length;
 
       const calibrate = ctx.calibrateReference !== false;
       let refOutcomes2: EndpointProbeOutcome[] | undefined;
@@ -1513,30 +1838,42 @@ export async function probeOpenAiCompatibleEndpoint(
         refOutcomes2 = await runWithConcurrency(
           activeProbes,
           concurrency,
-          (probe, idx) =>
-            fetchChatProbe(refChatUrl, refModelId, probe, {
+          async (probe, idx) => {
+            const outcome = await fetchChatProbe(refChatUrl, refModelId, probe, {
               apiKey: ctx.referenceApiKey,
+              headers: referenceHeaders,
               timeoutMs,
               maxRetries,
-              requestSeed: false,
-              seed: auditSeed + idx,
-              maxTokens: 384 + ((Math.abs(auditSeed) + idx * 37) % 256),
+              requestSeed: !refDisableOptionalParams,
+              seed: ((Math.abs(auditSeed) + 1_000_003 + idx) % 2_147_483_647) || 1,
+              maxTokens: probeMaxTokensList[idx],
               label: "Reference",
               phase: "reference-calibration-pass-2",
-            }),
+            });
+            if (outcome.rejectedParamHint) {
+              refDisableOptionalParams = true;
+            }
+            return outcome;
+          },
         );
+        for (const o of refOutcomes2) {
+          if (o.truncated) truncatedProbeIds.add(o.probe.id);
+        }
         const selfScores = activeIndices.map((idx) =>
           computeTextAgreement(
             refOutcomes[idx].response,
             refOutcomes2![idx].response,
           ),
         );
-        referenceSelfAgreement = Number(
-          (
-            selfScores.reduce((sum, score) => sum + score, 0) /
-            selfScores.length
-          ).toFixed(6),
-        );
+        referenceSelfAgreement =
+          selfScores.length > 0
+            ? Number(
+                (
+                  selfScores.reduce((sum, score) => sum + score, 0) /
+                  selfScores.length
+                ).toFixed(6),
+              )
+            : 1;
         const calibrated = calibrateDifferentialThresholds(
           referenceSelfAgreement,
         );
@@ -1548,91 +1885,51 @@ export async function probeOpenAiCompatibleEndpoint(
         calibratedSwapThreshold = uncalibrated.swapThreshold;
       }
 
-      const agreements = targetOutcomes.map((targetOut, idx) => {
-        const refOut1 = refOutcomes[idx];
-        const score1 = computeTextAgreement(refOut1.response, targetOut.response);
-        const score2 = refOutcomes2
-          ? computeTextAgreement(refOutcomes2[idx].response, targetOut.response)
-          : 0;
-        const score = Math.max(score1, score2);
-        probeSummaries[idx].referencePreview = previewText(refOut1.response);
-        probeSummaries[idx].agreementScore = score;
-        return score;
-      });
-
-      const diffAgreements = activeIndices.map((idx) => agreements[idx]);
-      const exactCount = activeIndices.filter((idx) => {
-        const a = targetOutcomes[idx].response
-          .trim()
-          .replace(/\s+/g, " ")
-          .toLowerCase();
-        if (!a) return false;
-        const b1 = refOutcomes[idx].response
-          .trim()
-          .replace(/\s+/g, " ")
-          .toLowerCase();
-        const b2 = refOutcomes2
-          ? refOutcomes2[idx].response
-              .trim()
-              .replace(/\s+/g, " ")
-              .toLowerCase()
-          : "";
-        return a === b1 || (b2.length > 0 && a === b2);
-      }).length;
-
-      referenceAgreementRate = Number(
-        (
-          diffAgreements.reduce((sum, score) => sum + score, 0) /
-          diffAgreements.length
-        ).toFixed(6),
-      );
-      exactMatchRate = Number((exactCount / activeIndices.length).toFixed(6));
+      const refEntries: RefBaselineEntry[] = refOutcomes.map((o, idx) => ({
+        response: o.response,
+        ...(refOutcomes2 ? { pass2Response: refOutcomes2[idx].response } : {}),
+        reasoningPresent: o.reasoningPresent,
+        capabilityProbePassed: o.capabilityProbePassed,
+      }));
 
       builtReferenceCache = {
         version: 1,
         modelId: refModelId,
         referenceEndpoint: refChatUrl,
         createdAt: Math.floor(Date.now() / 1000),
+        auditSeed,
         probes: refOutcomes.map((o, idx) => ({
           sampleId: o.probe.id,
           response: o.response,
           ...(refOutcomes2 ? { pass2Response: refOutcomes2[idx].response } : {}),
           reasoningPresent: o.reasoningPresent,
           capabilityProbePassed: o.capabilityProbePassed,
+          maxTokens: probeMaxTokensList[idx],
         })),
         referenceSelfAgreement,
         calibratedConsistentThreshold,
         calibratedSwapThreshold,
       };
 
-      const refCapabilityPassed = refOutcomes.every(
-        (o) => o.capabilityProbePassed,
-      );
-      if (
-        modelIdStatus === "VARIANT_MISMATCH" ||
-        (refCapabilityPassed && !targetCapabilityPassed) ||
-        !targetCapabilityPassed
-      ) {
-        differentialVerdictOverride = "MODEL_SWAP";
-      } else if (
-        activeProbes.length < MIN_DIFFERENTIAL_PROBES ||
-        activeIndices.length < MIN_OPEN_ENDED_DIFFERENTIAL_PROBES
-      ) {
-        differentialVerdictOverride = "INSUFFICIENT_SAMPLES";
-      } else if (
-        typeof referenceSelfAgreement === "number" &&
-        referenceSelfAgreement < MIN_REFERENCE_SELF_AGREEMENT
-      ) {
-        differentialVerdictOverride = "INSUFFICIENT_SAMPLES";
-      } else if (referenceAgreementRate < calibratedSwapThreshold) {
-        differentialVerdictOverride = "MODEL_SWAP";
-      } else if (referenceAgreementRate < calibratedConsistentThreshold) {
-        differentialVerdictOverride = "QUANT_DRIFT";
-      } else if (reasoningParity === "MISSING_ON_TARGET") {
-        differentialVerdictOverride = "QUANT_DRIFT";
-      } else {
-        differentialVerdictOverride = "CONSISTENT";
-      }
+      const evaluated = evaluateDifferentialComparison({
+        probes: activeProbes,
+        targetSlots,
+        probeSummaries,
+        refEntries,
+        activeIndices,
+        modelIdStatus,
+        targetCapabilityPassed,
+        referenceSelfAgreement,
+        calibratedConsistentThreshold,
+        calibratedSwapThreshold,
+        hasFailedProbes: failedProbes.length > 0,
+      });
+      referenceReasoningTraces = evaluated.referenceReasoningTraces;
+      targetReasoningTraces = evaluated.comparedTargetReasoningTraces;
+      reasoningParity = evaluated.reasoningParity;
+      referenceAgreementRate = evaluated.referenceAgreementRate;
+      exactMatchRate = evaluated.exactMatchRate;
+      differentialVerdictOverride = evaluated.verdictOverride;
       referenceMinTokens = 0;
     }
     referenceHashSha256 = sha256Hex(
@@ -1674,6 +1971,9 @@ export async function probeOpenAiCompatibleEndpoint(
   } else if (modelIdStatus === "VARIANT_MISMATCH") {
     scorecard = { ...scorecard, verdict: "MODEL_SWAP" };
   }
+  if (failedProbes.length > 0 && scorecard.verdict === "CONSISTENT") {
+    scorecard = { ...scorecard, verdict: "INSUFFICIENT_SAMPLES" };
+  }
 
   const findings = buildDiagnosticsFindings({
     verificationMode,
@@ -1688,20 +1988,38 @@ export async function probeOpenAiCompatibleEndpoint(
     reasoningParity,
     targetReasoningTraces,
     referenceReasoningTraces,
-    probeCount: activeProbes.length,
+    probeCount: targetOutcomes.length,
     referenceAgreementRate,
     referenceSelfAgreement,
     calibratedConsistentThreshold,
     calibratedSwapThreshold,
     verdict: scorecard.verdict,
   });
-  const openEndedProbeCount = activeProbes.filter(
-    (p) => p.includeInDifferential !== false,
-  ).length;
+  if (failedProbes.length > 0) {
+    findings.push(
+      `${failedProbes.length}/${activeProbes.length} probe(s) failed (${failedProbes.map((f) => f.sampleId).join(", ")}); partial results preserved and CONSISTENT withheld.`,
+    );
+  }
+  if (autoExcludedShortProbes > 0) {
+    findings.push(
+      `Auto-excluded ${autoExcludedShortProbes} short fixed-answer probe(s) (<4 reference tokens) from differential text-agreement averaging.`,
+    );
+  }
+  if (truncatedProbeIds.size > 0) {
+    const truncatedList = Array.from(truncatedProbeIds);
+    findings.push(
+      `${truncatedList.length} probe response(s) hit token limit or returned only reasoning tokens (${truncatedList.slice(0, 5).join(", ")}); consider increasing --max-tokens.`,
+    );
+  }
+  if (observedPeerIds.length > 1) {
+    findings.push(
+      `Warning: ${observedPeerIds.length} distinct x-antseed-peer-id headers answered within a single audit (${observedPeerIds.join(", ")}).`,
+    );
+  }
   if (
     verificationMode === "REFERENCE_DIFFERENTIAL" &&
     (activeProbes.length < MIN_DIFFERENTIAL_PROBES ||
-      openEndedProbeCount < MIN_OPEN_ENDED_DIFFERENTIAL_PROBES)
+      openEndedDifferentialCount < MIN_OPEN_ENDED_DIFFERENTIAL_PROBES)
   ) {
     findings.push(
       `Differential audit requires at least ${MIN_DIFFERENTIAL_PROBES} total probes and ${MIN_OPEN_ENDED_DIFFERENTIAL_PROBES} open-ended probes; marked INSUFFICIENT_SAMPLES.`,
@@ -1711,6 +2029,8 @@ export async function probeOpenAiCompatibleEndpoint(
   const diagnostics: LiveProbeDiagnostics = {
     verificationMode,
     observedModels,
+    ...(observedPeerIds.length > 0 ? { observedPeerIds } : {}),
+    ...(observedServices.length > 0 ? { observedServices } : {}),
     modelIdStatus,
     targetReasoningTraces,
     referenceReasoningTraces,
@@ -1723,6 +2043,7 @@ export async function probeOpenAiCompatibleEndpoint(
     selfReportedLogprobsIgnored: logprobsSupported,
     auditSeed,
     probeIds,
+    ...(failedProbes.length > 0 ? { failedProbes } : {}),
     probeSummaries,
     findings,
   };

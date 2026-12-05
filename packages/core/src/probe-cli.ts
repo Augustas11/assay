@@ -11,6 +11,7 @@ import {
 import {
   buildEip712Attestation,
   canonicalizeJson,
+  generateEd25519Keypair,
   sha256Hex,
   verifyScorecardEip712,
 } from "./crypto.js";
@@ -29,8 +30,10 @@ class CliArgError extends Error {
 interface BatchTargetEntry {
   name?: string;
   url: string;
+  model?: string;
   ens?: string;
   apiKey?: string;
+  headers?: Record<string, string>;
 }
 
 interface ProbeCliArgs {
@@ -39,6 +42,7 @@ interface ProbeCliArgs {
   model?: string;
   ens: string;
   apiKey?: string;
+  headers?: Record<string, string>;
   referenceUrl?: string;
   referenceModel?: string;
   referenceApiKey?: string;
@@ -50,9 +54,10 @@ interface ProbeCliArgs {
   allowPublicProbes: boolean;
   sampleProbes?: number;
   probeSeed?: number;
+  maxTokens?: number;
   outPath?: string;
   signingKey?: string;
-  eip712Key?: `0x${string}`;
+  eip712KeyRaw?: string;
   eip712ChainId?: number;
   eip712Contract?: `0x${string}`;
   hcsTopicId?: string;
@@ -75,6 +80,12 @@ interface VerifyCliArgs {
   pubkeyPath?: string;
   maxAgeSec: number;
   allowDiff: boolean;
+  json: boolean;
+  help: boolean;
+}
+
+interface KeygenCliArgs {
+  outPrefix?: string;
   json: boolean;
   help: boolean;
 }
@@ -120,6 +131,65 @@ function resolveSigningKeyPem(rawOrPath?: string): string | undefined {
       `Unable to read --signing-key file '${val}': ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+function resolveEip712Key(rawOrPath?: string): `0x${string}` | undefined {
+  const val = rawOrPath?.trim();
+  if (!val) return undefined;
+  if (/^0x[0-9a-fA-F]{64}$/.test(val)) {
+    return val as `0x${string}`;
+  }
+  if (/^0x/i.test(val) && !val.includes("/") && !val.includes("\\")) {
+    throw new CliArgError("Invalid --eip712-key; expected 0x-prefixed 32-byte hex private key or file path");
+  }
+  let fileContent: string;
+  try {
+    fileContent = readFileSync(val, "utf8").trim();
+  } catch (err) {
+    throw new CliArgError(
+      `Invalid --eip712-key; expected 0x-prefixed 32-byte hex private key or readable key file '${val}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!/^0x[0-9a-fA-F]{64}$/.test(fileContent)) {
+    throw new CliArgError(
+      `Invalid key contents in --eip712-key file '${val}'; expected 0x-prefixed 32-byte hex private key`,
+    );
+  }
+  return fileContent as `0x${string}`;
+}
+
+function parseHeaderString(raw: string, contextLabel: string): { name: string; value: string } {
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx <= 0) {
+    throw new CliArgError(`Invalid ${contextLabel} '${raw}'; expected 'Header-Name: value'`);
+  }
+  const name = raw.slice(0, colonIdx).trim();
+  const value = raw.slice(colonIdx + 1).trim();
+  if (!name || /[\r\n:]/.test(name)) {
+    throw new CliArgError(`Invalid header name in ${contextLabel} '${raw}'`);
+  }
+  if (/[\r\n]/.test(value)) {
+    throw new CliArgError(`Invalid CR/LF in header value for '${name}' (${contextLabel})`);
+  }
+  return { name, value };
+}
+
+function validateHeaderRecord(rawHeaders: unknown, contextLabel: string): Record<string, string> {
+  if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) {
+    throw new CliArgError(`Invalid headers object at ${contextLabel}; expected { "Header-Name": "value" }`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawHeaders as Record<string, unknown>)) {
+    const name = k.trim();
+    if (!name || /[\r\n:]/.test(name)) {
+      throw new CliArgError(`Invalid header name '${k}' at ${contextLabel}`);
+    }
+    if (typeof v !== "string" || /[\r\n]/.test(v)) {
+      throw new CliArgError(`Invalid string header value for '${name}' at ${contextLabel}`);
+    }
+    out[name] = v;
+  }
+  return out;
 }
 
 function tokenizeArgv(argv: string[]): Array<{ flag: string; inlineVal?: string; isPositional: boolean }> {
@@ -195,7 +265,7 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
     calibrateReference: true,
     allowPublicProbes: false,
     signingKey: process.env.ASSAY_SIGNING_KEY_PEM,
-    eip712Key: process.env.ASSAY_EIP712_PRIVATE_KEY as `0x${string}` | undefined,
+    eip712KeyRaw: process.env.ASSAY_EIP712_KEY ?? process.env.ASSAY_EIP712_PRIVATE_KEY,
     eip712ChainId: process.env.ASSAY_EIP712_CHAIN_ID
       ? Number(process.env.ASSAY_EIP712_CHAIN_ID)
       : undefined,
@@ -266,6 +336,24 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
       case "--api-key": {
         const res = consumeValue(tokens, i, "--api-key");
         args.apiKey = res.value;
+        i = res.nextIndex;
+        break;
+      }
+      case "--header":
+      case "--seller-header": {
+        const res = consumeValue(tokens, i, flag);
+        const parsed = parseHeaderString(res.value, flag);
+        args.headers = { ...(args.headers ?? {}), [parsed.name]: parsed.value };
+        i = res.nextIndex;
+        break;
+      }
+      case "--max-tokens": {
+        const res = consumeValue(tokens, i, "--max-tokens");
+        const parsed = Number(res.value);
+        if (!Number.isInteger(parsed) || parsed < 64 || parsed > 16_384) {
+          throw new CliArgError(`Invalid --max-tokens '${res.value}'; expected integer in [64, 16384]`);
+        }
+        args.maxTokens = parsed;
         i = res.nextIndex;
         break;
       }
@@ -355,10 +443,7 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
       }
       case "--eip712-key": {
         const res = consumeValue(tokens, i, "--eip712-key");
-        if (!/^0x[0-9a-fA-F]{64}$/.test(res.value.trim())) {
-          throw new CliArgError("Invalid --eip712-key; expected 0x-prefixed 32-byte hex private key");
-        }
-        args.eip712Key = res.value.trim() as `0x${string}`;
+        args.eip712KeyRaw = res.value.trim();
         i = res.nextIndex;
         break;
       }
@@ -534,28 +619,32 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
     [
       `Assay CLI v${ASSAY_CLI_VERSION}`,
       "Usage:",
-      "  assay [probe] --url <url> --model <id> [options]",
-      "  assay verify <scorecard.json> --pubkey <pem> [--expected-ens <ens>] [--expected-model <id>] [--json]",
-      "  assay verify <scorecard.json> --expected-signer <0x-addr> --eip712-chain-id <n> --eip712-contract <0x-addr> [--json]",
-      "  node packages/core/dist/probe-cli.js ...   (or: pnpm -s run probe -- ...)",
+      "  node packages/core/dist/probe-cli.js [probe] --url <url> --model <id> [options]",
+      "  node packages/core/dist/probe-cli.js verify <scorecard.json> --pubkey <pem> [--expected-ens <ens>] [--expected-model <id>] [--json]",
+      "  node packages/core/dist/probe-cli.js verify <scorecard.json> --expected-signer <0x-addr> --eip712-chain-id <n> --eip712-contract <0x-addr> [--json]",
+      "  node packages/core/dist/probe-cli.js keygen [--out-prefix <path>] [--json]",
+      "  (Or: pnpm -s run probe -- ...  |  assay verify <scorecard.json>  via pnpm --filter @assay/core exec assay)",
       "",
       "Probe Options:",
       "  --url <url>                   Target OpenAI-compatible base or /v1/chat/completions URL (or ASSAY_TARGET_URL)",
-      "  --targets <path>              Batch file of targets (JSON array/object or newline-separated URLs)",
-      "  --model <id>                  Claimed model artifact ID (or ASSAY_TARGET_MODEL)",
+      "  --targets <path>              Batch JSON/lines targets file (see schema below)",
+      "  --model <id>                  Claimed model ID (or ASSAY_TARGET_MODEL; optional if every --targets item sets model)",
+      "  --header, --seller-header <h> Repeatable custom header ('Name: Value'); cannot be combined with --targets",
       "  --reference-url <url>         Trusted reference URL (or ASSAY_REFERENCE_URL). Note: exact /v1/chat/completions skips /v1/completions auto-prefill",
       "  --reference-model <id>        Model ID on reference endpoint if different (or ASSAY_REFERENCE_MODEL)",
       "  --reference-api-key <key>     Optional Bearer API key for reference endpoint (or ASSAY_REFERENCE_API_KEY)",
       "  --reference-mode <mode>       auto | differential | prefill (default: auto)",
-      "  --no-calibrate                Skip second reference pass in differential mode (use static 80%/45% cutoffs)",
+      "  --no-calibrate                Skip second reference pass in differential mode (use static 90%/60% cutoffs)",
       "  --save-reference <path>       Save differential reference responses & calibration to JSON cache file",
       "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
       "  --probes-file <path>          Custom JSON array of { id, prompt, expectedSubstrings?, includeInDifferential? } (>= 8 probes for CONSISTENT; required with --eip712-key)",
+      "                                Short fixed-answer probes (<4 ref tokens) are auto-excluded from text agreement when includeInDifferential is omitted",
       "  --allow-public-probes         Dev/test only: allow EIP-712 attestation using the public 9-probe bank",
       "  --sample-probes <n>           Sample n probes from the active probe pool (rotates probe subset)",
       "  --probe-seed <int>            Optional PRNG seed for reproducible probe shuffling/sampling",
-      "  --signing-key <path-or-pem>   Persistent Ed25519 PKCS#8 private key for repeatable auditor identity",
-      "  --eip712-key <0x-hex>         Optional EVM private key to sign AssayEscrowGuard EIP-712 attestation",
+      "  --max-tokens <n>              Base completion token budget [64..16384] (default: 1536)",
+      "  --signing-key <path-or-pem>   Persistent Ed25519 PKCS#8 private key for repeatable auditor identity (generate via 'keygen' or openssl)",
+      "  --eip712-key <path-or-0x-hex> Optional EVM private key file path or 0x hex (or ASSAY_EIP712_KEY / ASSAY_EIP712_PRIVATE_KEY)",
       "  --eip712-chain-id <n>         Required with --eip712-key: EVM chain ID for EIP-712 domain",
       "  --eip712-contract <0x-addr>   Required with --eip712-key: AssayEscrowGuard address for EIP-712 domain",
       "  --hcs-topic <id>              Optional HCS topic ID stamp (default: unanchored-local)",
@@ -569,6 +658,14 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --json                        Emit strict JSON (both success and error payloads go to stdout)",
       "  -v, --version                 Print CLI version",
       "  -h, --help                    Show this help message",
+      "",
+      "Batch --targets JSON Schema:",
+      "  [ { \"name\": \"seller-a\", \"url\": \"https://...\", \"model\": \"...\", \"ens\": \"...\", \"apiKey\": \"...\", \"headers\": { \"X-Peer\": \"...\" } } ]",
+      "  Or newline-separated URLs. Global --api-key/--header are disallowed with --targets; set per-target apiKey/headers instead.",
+      "",
+      "Generate Auditor Ed25519 Keypair:",
+      "  node packages/core/dist/probe-cli.js keygen --out-prefix ./auditor-ed25519",
+      "  Or: openssl genpkey -algorithm ED25519 -out auditor.pem && openssl pkey -in auditor.pem -pubout -out auditor.pub.pem",
     ].join("\n"),
   );
 }
@@ -577,7 +674,7 @@ function printVerifyUsage(stream: "stdout" | "stderr" = "stdout"): void {
   const write = stream === "stderr" ? console.error : console.log;
   write(
     [
-      "Usage: assay verify <scorecard.json> [options]",
+      "Usage: node packages/core/dist/probe-cli.js verify <scorecard.json> [options]",
       "",
       "Options:",
       "  --file <path>                 Scorecard JSON file path (if not passed positionally)",
@@ -591,6 +688,20 @@ function printVerifyUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --allow-diff                  Exit 0 if signature+binding+fresh pass even when verdict != CONSISTENT",
       "  --json                        Emit JSON verification report",
       "  -h, --help                    Show verify help",
+    ].join("\n"),
+  );
+}
+
+function printKeygenUsage(stream: "stdout" | "stderr" = "stdout"): void {
+  const write = stream === "stderr" ? console.error : console.log;
+  write(
+    [
+      "Usage: node packages/core/dist/probe-cli.js keygen [options]",
+      "",
+      "Options:",
+      "  --out-prefix <path>           Write <path>.pem (0600) and <path>.pub.pem (0644)",
+      "  --json                        Emit JSON keypair output",
+      "  -h, --help                    Show keygen help",
     ].join("\n"),
   );
 }
@@ -632,11 +743,18 @@ function loadBatchTargets(filePath: string): BatchTargetEntry[] {
       if (!obj.url) {
         throw new CliArgError(`Missing url at --targets[${idx}]`);
       }
+      if (obj.model !== undefined && (typeof obj.model !== "string" || !obj.model.trim())) {
+        throw new CliArgError(`Invalid model at --targets[${idx}].model; expected non-empty string`);
+      }
       return {
         name: obj.name ?? `target-${idx + 1}`,
         url: validateHttpUrl(obj.url, `--targets[${idx}].url`),
+        ...(obj.model ? { model: obj.model.trim() } : {}),
         ens: obj.ens,
         apiKey: obj.apiKey,
+        ...(obj.headers !== undefined
+          ? { headers: validateHeaderRecord(obj.headers, `--targets[${idx}].headers`) }
+          : {}),
       };
     });
   }
@@ -773,6 +891,17 @@ function printHumanAudit(url: string, model: string, result: Aip3AuditResult, re
   console.log(
     `Observed Model(s):  ${d.observedModels.length > 0 ? d.observedModels.join(", ") : "<omitted>"} (${d.modelIdStatus})`,
   );
+  if (d.observedPeerIds && d.observedPeerIds.length > 0) {
+    console.log(`Observed Peer(s):   ${d.observedPeerIds.join(", ")}`);
+  }
+  if (d.observedServices && d.observedServices.length > 0) {
+    console.log(`Observed Service:   ${d.observedServices.join(", ")}`);
+  }
+  if (d.failedProbes && d.failedProbes.length > 0) {
+    console.log(
+      `Failed Probes:      ${d.failedProbes.length} (${d.failedProbes.map((f) => f.sampleId).join(", ")})`,
+    );
+  }
   console.log(`Verification Mode:  ${d.verificationMode}`);
   console.log(`Latency:            ${result.latencyMs}ms`);
   console.log(
@@ -1013,8 +1142,8 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     }
   }
 
-  const trustPinned = Boolean(pinnedPubkey || args.expectedSigner);
-  if (!trustPinned) {
+  const trustAnchorConfigured = Boolean(pinnedPubkey || args.expectedSigner);
+  if (!trustAnchorConfigured) {
     claims.reasons.push(
       "No pinned --pubkey or --expected-signer provided (self-consistent only, not trusted)",
     );
@@ -1025,6 +1154,7 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     (Boolean(claims["audit.signature"]) &&
       (!embeddedPubkey || pinnedPubkey.trim() === embeddedPubkey.trim()));
   const eip712PinnedOk = !args.expectedSigner || eip712Valid === true;
+  const trustPinned = trustAnchorConfigured && ed25519PinnedOk && eip712PinnedOk;
 
   const verified =
     trustPinned &&
@@ -1033,9 +1163,7 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     claims["audit.binding"] &&
     claims["audit.fresh"] &&
     (args.allowDiff || claims["audit.consistent"]) &&
-    (eip712Valid === null || eip712Valid) &&
-    ed25519PinnedOk &&
-    eip712PinnedOk;
+    (eip712Valid === null || eip712Valid);
 
   if (args.json) {
     console.log(
@@ -1043,7 +1171,8 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
         ok: true,
         verified,
         trustPinned,
-        selfConsistentOnly: !trustPinned,
+        trustAnchorConfigured,
+        selfConsistentOnly: !trustAnchorConfigured,
         shaMatch,
         verdict: scorecard.verdict,
         providerEns: scorecard.providerEns,
@@ -1063,9 +1192,13 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
     console.log(`Binding:       ${claims["audit.binding"]}`);
     console.log(`Fresh:         ${claims["audit.fresh"]}`);
     console.log(`Consistent:    ${claims["audit.consistent"]}`);
-    if (!trustPinned) {
+    if (!trustAnchorConfigured) {
       console.log(
         "Trust Anchor:  MISSING (--pubkey or --expected-signer required; self-consistent only)",
+      );
+    } else if (!trustPinned) {
+      console.log(
+        "Trust Anchor:  FAILED (pinned key/signer verification did not match)",
       );
     }
     if (eip712Valid !== null) {
@@ -1078,6 +1211,81 @@ async function runVerifySubcommand(rawArgv: string[]): Promise<void> {
   }
 
   process.exit(verified ? 0 : 2);
+}
+
+async function runKeygenSubcommand(rawArgv: string[]): Promise<void> {
+  const jsonRequested = rawArgv.includes("--json");
+  const args: KeygenCliArgs = { json: false, help: false };
+  const tokens = tokenizeArgv(rawArgv);
+  try {
+    for (let i = 0; i < tokens.length; i++) {
+      const { flag, isPositional } = tokens[i];
+      if (isPositional) {
+        throw new CliArgError(`Unexpected positional argument '${flag}'`);
+      }
+      switch (flag) {
+        case "--help":
+        case "-h":
+          args.help = true;
+          break;
+        case "--json":
+          args.json = true;
+          break;
+        case "--out-prefix": {
+          const res = consumeValue(tokens, i, "--out-prefix");
+          args.outPrefix = res.value;
+          i = res.nextIndex;
+          break;
+        }
+        default:
+          throw new CliArgError(`Unknown keygen flag: ${flag}`);
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (jsonRequested) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+      printKeygenUsage("stderr");
+    }
+    process.exit(1);
+  }
+
+  if (args.help) {
+    printKeygenUsage("stdout");
+    process.exit(0);
+  }
+
+  const keypair = generateEd25519Keypair();
+  let privateKeyPath: string | undefined;
+  let publicKeyPath: string | undefined;
+  if (args.outPrefix) {
+    privateKeyPath = `${args.outPrefix}.pem`;
+    publicKeyPath = `${args.outPrefix}.pub.pem`;
+    mkdirSync(dirname(privateKeyPath), { recursive: true });
+    writeFileSync(privateKeyPath, keypair.privateKeyPem, { encoding: "utf8", mode: 0o600 });
+    writeFileSync(publicKeyPath, keypair.publicKeyPem, { encoding: "utf8", mode: 0o644 });
+  }
+
+  if (args.json) {
+    console.log(
+      serializeJson({
+        ok: true,
+        ...(privateKeyPath ? { privateKeyPath, publicKeyPath } : {}),
+        privateKeyPem: keypair.privateKeyPem,
+        publicKeyPem: keypair.publicKeyPem,
+      }),
+    );
+  } else if (privateKeyPath && publicKeyPath) {
+    console.log(`Generated Ed25519 keypair:`);
+    console.log(`  Private key (--signing-key): ${privateKeyPath}`);
+    console.log(`  Public key (--pubkey):       ${publicKeyPath}`);
+  } else {
+    console.log(keypair.privateKeyPem.trimEnd());
+    console.log(keypair.publicKeyPem.trimEnd());
+  }
+  process.exit(0);
 }
 
 async function runProbeCommand(rawArgv: string[]): Promise<void> {
@@ -1105,7 +1313,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     process.exit(0);
   }
 
-  if ((!args.url && !args.targetsFile) || !args.model) {
+  if ((!args.url && !args.targetsFile) || (!args.targetsFile && !args.model)) {
     const msg = "Both --url (or --targets) and --model are required.";
     if (args.json) {
       console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
@@ -1116,9 +1324,10 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  if (args.targetsFile && args.apiKey) {
-    const msg =
-      "Global --api-key cannot be combined with --targets to prevent leaking secrets across hosts; specify per-target apiKey inside the targets JSON file";
+  if (args.targetsFile && (args.apiKey || args.headers)) {
+    const msg = args.apiKey
+      ? "Global --api-key cannot be combined with --targets to prevent leaking secrets across hosts; specify per-target apiKey inside the targets JSON file"
+      : "Global --header/--seller-header cannot be combined with --targets to prevent leaking routing/auth headers across hosts; specify per-target headers inside the targets JSON file";
     if (args.json) {
       console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
     } else {
@@ -1127,7 +1336,37 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  if (args.eip712Key && (!args.eip712ChainId || !args.eip712Contract)) {
+  let signingPrivateKeyPem: string | undefined;
+  let resolvedEip712Key: `0x${string}` | undefined;
+  let loadedCache: ReferenceDifferentialCache | undefined;
+  let customProbes: LiveProbePrompt[] | undefined;
+  let targets: BatchTargetEntry[] | null = null;
+  try {
+    signingPrivateKeyPem = resolveSigningKeyPem(args.signingKey);
+    resolvedEip712Key = resolveEip712Key(args.eip712KeyRaw);
+    if (args.referenceCachePath) {
+      loadedCache = loadReferenceCache(args.referenceCachePath);
+    }
+    customProbes = loadAndSelectProbes(args.probesFile, args.sampleProbes, args.probeSeed);
+    if (args.targetsFile) {
+      targets = loadBatchTargets(args.targetsFile);
+      if (!args.model && targets.some((t) => !t.model)) {
+        throw new CliArgError(
+          "Every entry in --targets must include 'model' when global --model is omitted.",
+        );
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (args.json) {
+      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exit(1);
+  }
+
+  if (resolvedEip712Key && (!args.eip712ChainId || !args.eip712Contract)) {
     const msg =
       "Signing with --eip712-key requires explicit --eip712-chain-id and --eip712-contract (no implicit testnet/placeholder defaults)";
     if (args.json) {
@@ -1138,32 +1377,9 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  if (args.eip712Key && !args.probesFile && !args.allowPublicProbes) {
+  if (resolvedEip712Key && !args.probesFile && !args.allowPublicProbes) {
     const msg =
       "Signing an attested EIP-712 scorecard with --eip712-key requires a private --probes-file <path> (or explicit --allow-public-probes for dev tests)";
-    if (args.json) {
-      console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
-    } else {
-      console.error(`Error: ${msg}`);
-    }
-    process.exit(1);
-  }
-
-  let signingPrivateKeyPem: string | undefined;
-  let loadedCache: ReferenceDifferentialCache | undefined;
-  let customProbes: LiveProbePrompt[] | undefined;
-  let targets: BatchTargetEntry[] | null = null;
-  try {
-    signingPrivateKeyPem = resolveSigningKeyPem(args.signingKey);
-    if (args.referenceCachePath) {
-      loadedCache = loadReferenceCache(args.referenceCachePath);
-    }
-    customProbes = loadAndSelectProbes(args.probesFile, args.sampleProbes, args.probeSeed);
-    if (args.targetsFile) {
-      targets = loadBatchTargets(args.targetsFile);
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
     if (args.json) {
       console.log(serializeJson({ ok: false, code: "INVALID_ARGS", error: msg }));
     } else {
@@ -1177,18 +1393,21 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
   try {
     if (targets) {
       type BatchEntryResult =
-        | ({ name?: string; url: string; ok: true } & Aip3AuditResult)
-        | { name?: string; url: string; ok: false; error: string };
+        | ({ name?: string; url: string; model: string; ok: true } & Aip3AuditResult)
+        | { name?: string; url: string; model?: string; ok: false; error: string };
       const results: BatchEntryResult[] = [];
       let activeCache = loadedCache;
 
       for (const target of targets) {
+        const targetModel = target.model ?? args.model!;
         try {
           const audit = await verifier.runAudit({
-            modelId: args.model,
+            modelId: targetModel,
             sellerEndpoint: target.url,
             providerEns: target.ens ?? args.ens,
             apiKey: target.apiKey,
+            headers: target.headers,
+            maxTokens: args.maxTokens,
             referenceEndpoint: activeCache ? undefined : args.referenceUrl,
             referenceModelId: args.referenceModel,
             referenceApiKey: args.referenceApiKey,
@@ -1199,7 +1418,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             concurrency: args.concurrency,
             timeoutMs: args.timeoutMs,
             signingPrivateKeyPem,
-            eip712PrivateKey: args.eip712Key,
+            eip712PrivateKey: resolvedEip712Key,
             eip712ChainId: args.eip712ChainId,
             eip712VerifyingContract: args.eip712Contract,
             hcsTopicId: args.hcsTopicId,
@@ -1214,6 +1433,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
           results.push({
             name: target.name,
             url: target.url,
+            model: targetModel,
             ok: true,
             ...audit,
           });
@@ -1221,6 +1441,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
           results.push({
             name: target.name,
             url: target.url,
+            model: targetModel,
             ok: false,
             error: targetErr instanceof Error ? targetErr.message : String(targetErr),
           });
@@ -1231,7 +1452,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       const failedCount = results.length - succeededCount;
       const payload = {
         ok: failedCount === 0,
-        modelId: args.model,
+        modelId: args.model ?? (targets.map((t) => t.model).find(Boolean) ?? null),
         referenceUsed: args.referenceCachePath ?? args.referenceUrl ?? null,
         succeeded: succeededCount,
         failed: failedCount,
@@ -1255,8 +1476,12 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             typeof r.diagnostics.referenceAgreementRate === "number"
               ? `${(r.diagnostics.referenceAgreementRate * 100).toFixed(1)}%`
               : "n/a";
+          const peerSuffix =
+            r.diagnostics.observedPeerIds && r.diagnostics.observedPeerIds.length > 0
+              ? ` | peers=${r.diagnostics.observedPeerIds.join(",")}`
+              : "";
           console.log(
-            `- ${r.name ?? r.url}: ${r.verdict} / ${r.scorecard.verdict} | modelId=${r.diagnostics.modelIdStatus} | agree=${agr} | reason=${r.diagnostics.reasoningParity ?? "n/a"}`,
+            `- ${r.name ?? r.url}: ${r.verdict} / ${r.scorecard.verdict} | modelId=${r.diagnostics.modelIdStatus} | agree=${agr} | reason=${r.diagnostics.reasoningParity ?? "n/a"}${peerSuffix}`,
           );
         }
       }
@@ -1270,10 +1495,12 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     }
 
     const result = await verifier.runAudit({
-      modelId: args.model,
+      modelId: args.model!,
       sellerEndpoint: args.url!,
       providerEns: args.ens,
       apiKey: args.apiKey,
+      headers: args.headers,
+      maxTokens: args.maxTokens,
       referenceEndpoint: loadedCache ? undefined : args.referenceUrl,
       referenceModelId: args.referenceModel,
       referenceApiKey: args.referenceApiKey,
@@ -1284,7 +1511,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       concurrency: args.concurrency,
       timeoutMs: args.timeoutMs,
       signingPrivateKeyPem,
-      eip712PrivateKey: args.eip712Key,
+      eip712PrivateKey: resolvedEip712Key,
       eip712ChainId: args.eip712ChainId,
       eip712VerifyingContract: args.eip712Contract,
       hcsTopicId: args.hcsTopicId,
@@ -1294,13 +1521,14 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     if (args.saveReferencePath && result.referenceCache) {
       writeJsonFile(args.saveReferencePath, result.referenceCache);
     }
+    const jsonOutput = { ok: true, ...result };
     if (args.outPath) {
-      writeJsonFile(args.outPath, result);
+      writeJsonFile(args.outPath, jsonOutput);
     }
     if (args.json) {
-      console.log(serializeJson(result));
+      console.log(serializeJson(jsonOutput));
     } else {
-      printHumanAudit(args.url!, args.model, result, args.referenceUrl);
+      printHumanAudit(args.url!, args.model!, result, args.referenceUrl);
     }
     process.exit(exitCodeForVerdict(result.verdict, args.failOnDiff));
   } catch (err) {
@@ -1318,6 +1546,10 @@ async function main(): Promise<void> {
   const raw = process.argv.slice(2);
   if (raw[0] === "verify") {
     await runVerifySubcommand(raw.slice(1));
+    return;
+  }
+  if (raw[0] === "keygen") {
+    await runKeygenSubcommand(raw.slice(1));
     return;
   }
   const probeArgv = raw[0] === "probe" ? raw.slice(1) : raw;
