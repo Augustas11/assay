@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {AssayArena} from "../src/AssayArena.sol";
+
+interface VmArena {
+    function prank(address msgSender) external;
+    function warp(uint256 newTimestamp) external;
+    function expectRevert(bytes calldata revertData) external;
+    function deal(address account, uint256 newBalance) external;
+}
+
+contract AssayArenaTest {
+    VmArena internal constant vm = VmArena(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    address internal governance = address(0xB10C);
+    address internal agentOne = address(0xA111);
+    address internal agentTwo = address(0xA222);
+    address internal rubberstampBot = address(0xBAD1);
+
+    AssayArena internal arena;
+
+    string internal constant REVEALED_ENS = "cutrate-q4.providers.assay.eth";
+    string internal constant REVEALED_URL = "https://target-04.assay.example/v1/chat/completions";
+    bytes32 internal constant REVEAL_SALT = keccak256("round-4-salt");
+
+    function setUp() public {
+        vm.warp(1_796_450_500);
+        arena = new AssayArena(governance);
+        vm.deal(governance, 5 ether);
+        vm.deal(agentOne, 2 ether);
+        vm.deal(agentTwo, 2 ether);
+        vm.deal(rubberstampBot, 2 ether);
+    }
+
+    function _openDefaultRound() internal returns (uint256) {
+        bytes32 commitment = keccak256(abi.encodePacked(REVEALED_ENS, REVEALED_URL, REVEAL_SALT));
+        vm.prank(governance);
+        return arena.openRound{value: 0.1 ether}(
+            commitment,
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            0.005 ether,
+            uint64(1 hours)
+        );
+    }
+
+    function test_BondToEnterAndByoToolSubmission() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        uint8 verdictDrift = arena.VERDICT_QUANT_DRIFT();
+        vm.prank(agentOne);
+        arena.submitVerdict(
+            roundId,
+            verdictDrift,
+            keccak256("scorecard-agent-one"),
+            "byo-vllm-probe"
+        );
+
+        (
+            bool bonded,
+            uint256 bondDeposited,
+            bool submitted,
+            uint8 verdict,
+            bytes32 scHash,
+            string memory toolTag,
+            ,
+            ,
+        ) = arena.submissions(roundId, agentOne);
+
+        require(bonded && bondDeposited == 0.005 ether, "Expected bond recorded");
+        require(submitted && verdict == 2, "Expected QUANT_DRIFT verdict");
+        require(scHash == keccak256("scorecard-agent-one"), "Unexpected scorecard hash");
+        require(keccak256(bytes(toolTag)) == keccak256("byo-vllm-probe"), "Unexpected toolTag");
+    }
+
+    function test_AccurateAuditorsSplitBountyAndSlashedBond() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+        vm.prank(agentTwo);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+        vm.prank(rubberstampBot);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        vm.prank(agentOne);
+        arena.submitVerdict(roundId, 2, keccak256("s1"), "assay-prefill-cli");
+        vm.prank(agentTwo);
+        arena.submitVerdict(roundId, 2, keccak256("s2"), "byo-vllm-probe");
+        vm.prank(rubberstampBot);
+        arena.submitVerdict(roundId, 1, keccak256("s3"), "byo-trivia-only");
+
+        vm.prank(governance);
+        arena.settleRound(roundId, 2, REVEALED_ENS, REVEALED_URL, REVEAL_SALT);
+
+        // Bounty (0.1 ether) + slashed rubberstamp bond (0.005 ether) = 0.105 ether split across 2 winners = 0.0525 ether each
+        uint256 expectedShare = 0.0525 ether;
+        require(
+            arena.claimableRewards(agentOne) == 0.005 ether + expectedShare,
+            "Winner 1 claimable mismatch"
+        );
+        require(
+            arena.claimableRewards(agentTwo) == 0.005 ether + expectedShare,
+            "Winner 2 claimable mismatch"
+        );
+        require(arena.claimableRewards(rubberstampBot) == 0, "Slashed bot should earn nothing");
+
+        (, , uint32 slashedCount, ) = arena.leaderboardStats(rubberstampBot);
+        require(slashedCount == 1, "Expected slash recorded");
+
+        uint256 beforeBal = agentOne.balance;
+        vm.prank(agentOne);
+        arena.claimRewards();
+        require(agentOne.balance == beforeBal + 0.005 ether + expectedShare, "Claim failed");
+    }
+
+    function test_UnbondedAuditorCannotSubmitVerdict() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Bond required"));
+        arena.submitVerdict(roundId, 2, keccak256("s1"), "assay-prefill-cli");
+    }
+
+    function test_InvalidCommitmentRevealReverts() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        vm.prank(governance);
+        vm.expectRevert(bytes("Commitment mismatch"));
+        arena.settleRound(roundId, 2, "wrong.providers.assay.eth", REVEALED_URL, REVEAL_SALT);
+    }
+}
