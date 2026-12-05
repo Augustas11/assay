@@ -1,0 +1,22 @@
+{
+  "name": "assay-monorepo",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "description": "Assay — Purity testing for AI compute: x402 mystery-shopper logprob clearinghouse, ENSv2 trust directory, Hedera HCS proofs, and Bloxchain escrow guardrails.",
+  "packageManager": "pnpm@10.32.1",
+  "scripts": {
+    "build": "pnpm --filter @assay/core build && pnpm --filter @assay/bloxchain-guard build && pnpm --filter @assay/ens-fleet build && pnpm --filter @assay/hedera-agent build && pnpm --filter @assay/web build",
+    "build:packages": "pnpm --filter @assay/core build && pnpm --filter @assay/bloxchain-guard build && pnpm --filter @assay/ens-fleet build && pnpm --filter @assay/hedera-agent build",
+    "test": "pnpm --filter @assay/core test && pnpm --filter @assay/bloxchain-guard test && pnpm --filter @assay/ens-fleet test && pnpm --filter @assay/hedera-agent test",
+    "verify:replay": "pnpm --filter @assay/core build && node packages/core/dist/replay.js --mode replay",
+    "contracts:test": "cd packages/contracts && forge test -vv",
+    "scorer:test": "cd packages/scorer && uv run pytest",
+    "secret:scan": "node scripts/secret-scan.mjs",
+    "dev": "pnpm --filter @assay/web dev"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}
