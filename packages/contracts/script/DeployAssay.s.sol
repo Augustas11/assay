@@ -8,7 +8,7 @@ import {AssayEscrowGuard} from "../src/AssayEscrowGuard.sol";
 interface VmDeploy {
     function envAddress(string calldata name) external returns (address);
     function envOr(string calldata name, address defaultValue) external returns (address);
-    function envOr(string calldata name, bool defaultValue) external returns (bool);
+    function envOr(string calldata name, uint256 defaultValue) external returns (uint256);
     function startBroadcast() external;
     function stopBroadcast() external;
 }
@@ -18,26 +18,32 @@ interface VmDeploy {
 contract DeployAssay {
     VmDeploy internal constant vm = VmDeploy(address(uint160(uint256(keccak256("hevm cheat code")))));
 
+    address internal constant ANVIL_DEFAULT_0 = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
+    address internal constant ANVIL_DEFAULT_1 = 0x70997970C51812dc3A010C7d01b50e0d17dc79C8;
+
     function run() external returns (address registryAddr, address guardAddr, address arenaAddr) {
+        uint256 expectedChainId = vm.envOr("EXPECTED_CHAIN_ID", uint256(0));
+        if (expectedChainId != 0) {
+            require(block.chainid == expectedChainId, "Chain ID mismatch");
+        }
+
         address fallbackGov = vm.envOr("ASSAY_BLOXCHAIN_ACCOUNT_ADDRESS", address(0));
         address governance = vm.envOr("ASSAY_GOVERNANCE_ADDRESS", fallbackGov);
         require(governance != address(0), "Set ASSAY_GOVERNANCE_ADDRESS or ASSAY_BLOXCHAIN_ACCOUNT_ADDRESS");
 
         address auditorSigner = vm.envAddress("ASSAY_AUDITOR_EVM_ADDRESS");
-        bool openInitialRound = vm.envOr("ASSAY_OPEN_INITIAL_ROUND", false);
+        require(auditorSigner != address(0), "Zero auditor signer");
+        if (block.chainid != 31337) {
+            require(
+                auditorSigner != ANVIL_DEFAULT_0 && auditorSigner != ANVIL_DEFAULT_1,
+                "Reject default test signer on live networks"
+            );
+        }
 
         vm.startBroadcast();
         AssayAgentRegistry registry = new AssayAgentRegistry();
         AssayEscrowGuard guard = new AssayEscrowGuard(governance, auditorSigner, uint64(7 days));
         AssayArena arena = new AssayArena(governance);
-        if (openInitialRound) {
-            arena.openRound{value: 0.01 ether}(
-                keccak256("assay-round-1"),
-                "Qwen/Qwen2.5-1.5B-Instruct",
-                0.005 ether,
-                uint64(1 days)
-            );
-        }
         vm.stopBroadcast();
 
         return (address(registry), address(guard), address(arena));

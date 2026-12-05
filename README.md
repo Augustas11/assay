@@ -72,8 +72,9 @@ Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** and *
 
 ```bash
 # 1. Deploy AssayAgentRegistry, AssayEscrowGuard, and AssayArena to Base Mainnet (chain 8453)
-ASSAY_GOVERNANCE_ADDRESS=0xYOUR_MULTISIG ASSAY_AUDITOR_EVM_ADDRESS=0xYOUR_AUDITOR ASSAY_OPEN_INITIAL_ROUND=true \
+EXPECTED_CHAIN_ID=8453 ASSAY_GOVERNANCE_ADDRESS=0xYOUR_MULTISIG ASSAY_AUDITOR_EVM_ADDRESS=0xYOUR_AUDITOR \
   pnpm run deploy:base -- --private-key $DEPLOYER_KEY
+#    Then open sealed rounds via the operator openRound flow using a random 32-byte salt.
 
 # 2. Provision Hedera Mainnet HCS Scorecard & P&L topics
 HEDERA_NETWORK=hedera:mainnet HEDERA_ACCOUNT_ID=0.0.XXXX HEDERA_PRIVATE_KEY=0xYOUR_KEY \
