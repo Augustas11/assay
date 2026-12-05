@@ -1,0 +1,151 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { ArenaSection } from "../components/ArenaSection";
+import { DeveloperCodeSection } from "../components/DeveloperCodeSection";
+import { HeroSection } from "../components/HeroSection";
+import { Navbar } from "../components/Navbar";
+import { PurityArena } from "../components/PurityArena";
+import { TelemetryAndViralSection } from "../components/TelemetryAndViralSection";
+import type { ReplayResult, StateSnapshot } from "../components/types";
+
+export default function AssayConsolePage() {
+  const [state, setState] = useState<StateSnapshot | null>(null);
+  const [replay, setReplay] = useState<ReplayResult | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    void (async () => {
+      const res = await fetch("/api/state");
+      const data = (await res.json()) as StateSnapshot;
+      setState(data);
+    })();
+  }, []);
+
+  async function triggerProbe(providerEns: string) {
+    setBusy(`probe:${providerEns}`);
+    try {
+      const res = await fetch("/api/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ providerEns }),
+      });
+      const data = await res.json();
+      if (data.state) setState(data.state);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerBuyScorecard(providerEns: string) {
+    setBusy(`buy:${providerEns}`);
+    try {
+      const res = await fetch("/api/buy-scorecard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ providerEns }),
+      });
+      const data = await res.json();
+      if (data.state) setState(data.state);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerReplay() {
+    setBusy("replay");
+    try {
+      const res = await fetch("/api/replay", { method: "POST" });
+      const data = (await res.json()) as ReplayResult;
+      setReplay(data);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerArenaBond(auditorEns: string, verifierTool: string) {
+    setBusy("arena:bond");
+    try {
+      const res = await fetch("/api/arena", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "bond", auditorEns, verifierTool }),
+      });
+      const data = await res.json();
+      if (data.state) setState(data.state);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerArenaSubmit(params: {
+    auditorEns: string;
+    verifierTool: string;
+    verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
+    useAssayCli: boolean;
+  }) {
+    setBusy("arena:submit");
+    try {
+      const res = await fetch("/api/arena", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "submit", ...params }),
+      });
+      const data = await res.json();
+      if (data.state) setState(data.state);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function triggerArenaReset() {
+    setBusy("arena:reset");
+    try {
+      const res = await fetch("/api/arena", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reset" }),
+      });
+      const data = await res.json();
+      if (data.state) setState(data.state);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function scrollToArena() {
+    document.getElementById("arena")?.scrollIntoView({ behavior: "smooth" });
+  }
+
+  return (
+    <div className="min-h-screen bg-[#1a1a1a] text-[#fbfbfb]">
+      <Navbar busy={busy} onRunReplay={() => void triggerReplay()} />
+      <HeroSection
+        state={state}
+        replay={replay}
+        busy={busy}
+        onEnterArena={scrollToArena}
+      />
+      <ArenaSection
+        state={state}
+        busy={busy}
+        onPostBond={(auditorEns, verifierTool) =>
+          void triggerArenaBond(auditorEns, verifierTool)
+        }
+        onSubmitVerdict={(params) => void triggerArenaSubmit(params)}
+        onResetRound={() => void triggerArenaReset()}
+      />
+      <PurityArena
+        state={state}
+        busy={busy}
+        onProbe={(p) => void triggerProbe(p)}
+        onBuyScorecard={(p) => void triggerBuyScorecard(p)}
+      />
+      <DeveloperCodeSection />
+      <TelemetryAndViralSection
+        onEnterArena={scrollToArena}
+        onRunReplay={() => void triggerReplay()}
+      />
+    </div>
+  );
+}

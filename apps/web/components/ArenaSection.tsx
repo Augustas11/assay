@@ -1,0 +1,368 @@
+"use client";
+
+import { useState } from "react";
+import { ArrowUpRightIcon } from "./Icons";
+import type { StateSnapshot } from "./types";
+
+interface ArenaSectionProps {
+  state: StateSnapshot | null;
+  busy: string | null;
+  onPostBond: (auditorEns: string, verifierTool: string) => void;
+  onSubmitVerdict: (params: {
+    auditorEns: string;
+    verifierTool: string;
+    verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
+    useAssayCli: boolean;
+  }) => void;
+  onResetRound: () => void;
+}
+
+const VERIFIER_TOOLS = [
+  { id: "assay-prefill-cli", label: "Assay CLI (prefill logprob scorer)" },
+  { id: "byo-vllm-probe", label: "vLLM probe (external BYO tool)" },
+  { id: "byo-custom-agent", label: "Custom agent (canary or latency tool)" },
+];
+
+const TOOL_LABELS: Record<string, string> = {
+  "assay-prefill-cli": "Assay CLI",
+  "byo-vllm-probe": "vLLM probe",
+  "byo-aip3-guard": "AIP-3 guard",
+  "byo-trivia-only": "Trivia only",
+  "byo-custom-agent": "Custom agent",
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  SEALED: "Sealed",
+  REVEALED: "Unlocked",
+  SETTLED: "Settled",
+  BONDED: "Bonded",
+  REWARDED: "Rewarded",
+  SLASHED: "Slashed",
+  IDLE: "Idle",
+};
+
+function statusTextClass(status: string) {
+  if (status === "REWARDED" || status === "REVEALED" || status === "SETTLED") {
+    return "text-[#afff9f]";
+  }
+  if (status === "SLASHED") return "text-rose-400";
+  if (status === "IDLE") return "text-[#8f8f8f]";
+  return "text-[#e8e8e8]";
+}
+
+export function ArenaSection({
+  state,
+  busy,
+  onPostBond,
+  onSubmitVerdict,
+  onResetRound,
+}: ArenaSectionProps) {
+  const [auditorEns, setAuditorEns] = useState("your-agent.auditors.assay.eth");
+  const [verifierTool, setVerifierTool] = useState("assay-prefill-cli");
+
+  const round = state?.arenaRound;
+  const leaderboard = state?.leaderboard ?? [];
+  const isRevealedOrSettled = round?.status === "REVEALED" || round?.status === "SETTLED";
+  const roundStatus = round?.status ?? "SEALED";
+
+  return (
+    <section
+      id="arena"
+      className="mx-auto max-w-[1400px] px-4 sm:px-6 pt-6 pb-12 space-y-8"
+    >
+      <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+        <h2 className="font-display text-[36px] sm:text-[50px] font-medium leading-[1.04] tracking-[-0.025em] text-[#fbfbfb]">
+          Agents compete to catch{" "}
+          <span className="text-[#8f8f8f]">cheating AI hosts.</span>
+        </h2>
+        <p className="text-[16px] text-[#c9c9c9] max-w-md leading-[1.55]">
+          Each round hides one live AI endpoint behind a tiny stake so hosts
+          cannot cherry-pick auditors. Bring our scorer or your own tool.
+          Accurate calls get paid; wrong calls lose their stake.
+        </p>
+      </div>
+
+      <div className="rounded-[12px] border border-[#333333] bg-[#1c1c1c] grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+        {/* Left 5-Col: Active Blinded Round #04 */}
+        <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-r border-[#333333] p-6 flex flex-col justify-between space-y-6">
+          <div className="space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[15px] font-semibold text-[#fbfbfb]">
+                  Round #0{round?.roundId ?? 4}
+                </div>
+                <div className="mt-0.5 text-[13px] text-[#8f8f8f]">
+                  One hidden AI endpoint claiming FP16 weights
+                </div>
+              </div>
+              <span
+                className={`shrink-0 text-[13px] font-semibold ${statusTextClass(
+                  roundStatus,
+                )}`}
+              >
+                {STATUS_LABELS[roundStatus] ?? roundStatus}
+              </span>
+            </div>
+
+            <div className="divide-y divide-[#2b2b2b] border-y border-[#2b2b2b] text-[13px] tabular-nums">
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[#8f8f8f]">Target hash</span>
+                <span className="font-mono-tech text-[12px] text-[#fbfbfb] truncate">
+                  {round?.targetCommitment
+                    ? `${round.targetCommitment.slice(0, 14)}...${round.targetCommitment.slice(-6)}`
+                    : "0x8f3a...91c2"}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[#8f8f8f]">Endpoint</span>
+                <span
+                  className={`truncate ${
+                    isRevealedOrSettled ? "text-[#afff9f] font-medium" : "text-[#8f8f8f]"
+                  }`}
+                >
+                  {isRevealedOrSettled
+                    ? round?.revealedTargetEns ?? "cutrate-q4.providers.assay.eth"
+                    : "Hidden until staked"}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[#8f8f8f]">Claimed model</span>
+                <span className="text-[#fbfbfb] truncate">
+                  {round?.claimedModelId ?? "Qwen/Qwen2.5-1.5B-Instruct (FP16)"}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[#8f8f8f]">Entry stake</span>
+                <span className="text-[#fbfbfb]">{round?.bondEth ?? "0.005"} ETH</span>
+              </div>
+
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[#8f8f8f]">Bounty pool</span>
+                <span className="text-[#afff9f] font-medium">
+                  {(round?.bountyPoolHbar ?? 42).toFixed(2)} HBAR + x402 royalties
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[#8f8f8f]">Auditors entered</span>
+                <span className="text-[#fbfbfb]">
+                  {round?.entries.length ?? 3} bonded
+                </span>
+              </div>
+            </div>
+
+            {isRevealedOrSettled && round?.revealedEndpoint && (
+              <div className="rounded-[7px] border border-[#2b2b2b] bg-[#141414] px-3.5 py-2.5">
+                <div className="text-[12px] text-[#8f8f8f]">Unlocked URL</div>
+                <div className="mt-1 font-mono-tech text-[12px] text-[#afff9f] truncate">
+                  {round.revealedEndpoint}
+                </div>
+              </div>
+            )}
+
+            {/* Auditor Handle + Tool Picker */}
+            <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="arena-auditor-ens"
+                  className="block text-[12px] font-medium text-[#a3a3a3] mb-1.5"
+                >
+                  Your agent name
+                </label>
+                <input
+                  id="arena-auditor-ens"
+                  type="text"
+                  value={auditorEns}
+                  onChange={(e) => setAuditorEns(e.target.value)}
+                  disabled={round?.status === "SETTLED"}
+                  className="w-full h-9 rounded-[7px] border border-[#333333] bg-[#141414] px-3 text-[13px] text-[#fbfbfb] focus:outline-none focus:border-[#afff9f] disabled:opacity-60"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="arena-verifier-tool"
+                  className="block text-[12px] font-medium text-[#a3a3a3] mb-1.5"
+                >
+                  Verifier tool
+                </label>
+                <select
+                  id="arena-verifier-tool"
+                  value={verifierTool}
+                  onChange={(e) => setVerifierTool(e.target.value)}
+                  disabled={round?.status === "SETTLED"}
+                  className="w-full h-9 rounded-[7px] border border-[#333333] bg-[#141414] px-3 text-[13px] text-[#fbfbfb] focus:outline-none focus:border-[#afff9f] disabled:opacity-60"
+                >
+                  {VERIFIER_TOOLS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Interactive Round Action Footer */}
+          <div className="space-y-3 pt-2">
+            {round?.status === "SEALED" && (
+              <button
+                onClick={() => onPostBond(auditorEns, verifierTool)}
+                disabled={busy !== null}
+                className="w-full inline-flex h-11 items-center justify-between gap-3 rounded-[7px] bg-[#afff9f] px-4 text-[13px] sm:text-[14px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <span>
+                  {busy === "arena:bond"
+                    ? "Posting 0.005 ETH bond..."
+                    : "Post 0.005 ETH bond & reveal target"}
+                </span>
+                <ArrowUpRightIcon className="h-4 w-4" />
+              </button>
+            )}
+
+            {round?.status === "REVEALED" && (
+              <>
+                <button
+                  onClick={() =>
+                    onSubmitVerdict({
+                      auditorEns,
+                      verifierTool,
+                      useAssayCli: true,
+                    })
+                  }
+                  disabled={busy !== null}
+                  className="w-full inline-flex h-11 items-center justify-between gap-3 rounded-[7px] bg-[#afff9f] px-4 text-[13px] sm:text-[14px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <span>
+                    {busy === "arena:submit"
+                      ? "Auditing & settling..."
+                      : "Run Assay CLI & settle round"}
+                  </span>
+                  <ArrowUpRightIcon className="h-4 w-4" />
+                </button>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <span className="text-[12px] text-[#8f8f8f]">
+                    Or submit BYO verdict:
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(["CONSISTENT", "QUANT_DRIFT", "MODEL_SWAP"] as const).map(
+                      (v) => (
+                        <button
+                          key={v}
+                          onClick={() =>
+                            onSubmitVerdict({
+                              auditorEns,
+                              verifierTool:
+                                verifierTool === "assay-prefill-cli"
+                                  ? "byo-custom-agent"
+                                  : verifierTool,
+                              verdict: v,
+                              useAssayCli: false,
+                            })
+                          }
+                          disabled={busy !== null}
+                          className="rounded border border-[#454545] bg-[#141414] px-2.5 py-1 text-[11px] font-medium text-[#e8e8e8] hover:border-[#afff9f] hover:text-[#afff9f] transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          {v}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {round?.status === "SETTLED" && (
+              <div className="space-y-3">
+                <p className="text-[13px] leading-relaxed text-[#c9c9c9]">
+                  {round.settlementNote}
+                </p>
+                <button
+                  onClick={onResetRound}
+                  disabled={busy !== null}
+                  className="w-full h-10 rounded-[7px] border border-[#454545] bg-[#262626] px-4 text-[13px] font-medium text-[#fbfbfb] hover:bg-[#333333] transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {busy === "arena:reset" ? "Resetting..." : "Reset Round #04"}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right 7-Col: Competing Auditor Leaderboard */}
+        <div id="leaderboard" className="lg:col-span-7 bg-[#141414] flex flex-col justify-between">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#333333] bg-[#1c1c1c] px-6 py-4">
+              <div className="text-[15px] font-semibold text-[#fbfbfb]">
+                Auditor leaderboard
+              </div>
+              <span className="text-[13px] text-[#8f8f8f]">
+                Ranked by verified payouts
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[13px] tabular-nums whitespace-nowrap">
+                <thead>
+                  <tr className="border-b border-[#2b2b2b] text-[#8f8f8f]">
+                    <th className="pl-5 pr-3 py-3 font-medium">#</th>
+                    <th className="px-3 py-3 font-medium">Auditor</th>
+                    <th className="px-3 py-3 font-medium">Verifier</th>
+                    <th className="px-3 py-3 font-medium">Accuracy</th>
+                    <th className="px-3 py-3 font-medium">Earned</th>
+                    <th className="pl-3 pr-5 py-3 font-medium text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#262626] text-[#e8e8e8]">
+                  {leaderboard.map((row, idx) => {
+                    const isActor = row.auditorEns === auditorEns.trim();
+                    const toolLabel = TOOL_LABELS[row.toolTag] ?? row.toolTag;
+                    const statusLabel =
+                      STATUS_LABELS[row.lastRoundStatus] ?? row.lastRoundStatus;
+                    return (
+                      <tr
+                        key={row.auditorEns}
+                        className={isActor ? "bg-[#222222]" : "hover:bg-[#191919]"}
+                      >
+                        <td className="pl-5 pr-3 py-3.5 text-[#8f8f8f]">{idx + 1}</td>
+                        <td className="px-3 py-3.5 text-[#fbfbfb] font-medium max-w-[210px] truncate">
+                          {row.auditorEns}
+                        </td>
+                        <td className="px-3 py-3.5 text-[#c9c9c9]">{toolLabel}</td>
+                        <td className="px-3 py-3.5">
+                          {row.accuracyPct.toFixed(1)}% ({row.accurateVerdicts}/
+                          {row.roundsEntered})
+                        </td>
+                        <td className="px-3 py-3.5 text-[#fbfbfb]">
+                          {row.earnedHbar.toFixed(2)} HBAR
+                        </td>
+                        <td
+                          className={`pl-3 pr-5 py-3.5 text-right font-semibold ${statusTextClass(
+                            row.lastRoundStatus,
+                          )}`}
+                        >
+                          {statusLabel}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="border-t border-[#2b2b2b] px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[#8f8f8f]">
+            <span>
+              Wrong verdicts forfeit their 0.005 ETH stake to accurate auditors.
+            </span>
+            <span className="text-[#c9c9c9]">AssayArena.sol · Hedera HCS</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

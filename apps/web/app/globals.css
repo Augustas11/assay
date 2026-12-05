@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --bg-canvas: #1a1a1a;
+  --bg-pod: #111111;
+  --bg-surface: #1c1c1c;
+  --bg-hover: #262626;
+  --bg-accordion: #2b2b2b;
+  --border-hairline: #333333;
+  --border-strong: #454545;
+  --text-primary: #fbfbfb;
+  --text-secondary: #c9c9c9;
+  --text-muted: #8f8f8f;
+  --accent-lime: #afff9f;
+  --accent-lime-hover: #90f77c;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-figtree), ui-sans-serif, system-ui, sans-serif;
+  caret-color: var(--accent-lime);
+}
+
+.font-display {
+  font-family: var(--font-figtree), ui-sans-serif, system-ui, sans-serif;
+}
+
+.font-mono-tech {
+  font-family: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+img {
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--accent-lime);
+  outline-offset: 2px;
+}
+
+/* Custom scrollbar themed to Runware neutral ramp */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #141414;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #333333;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #454545;
+}
