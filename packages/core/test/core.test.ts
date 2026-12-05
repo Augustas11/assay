@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   buildViralReceiptCard,
   canonicalizeJson,
+  createDemoEvidenceBundles,
   generateSignedDemoEnvelopes,
+  scoreEvidenceBundle,
   verifyScorecardEd25519,
   verifyScorecardEip712,
   verifyStapledScorecard,
@@ -78,5 +80,22 @@ describe("@assay/core", () => {
     const res = await runDeterministicReplay();
     expect(res.allPassed).toBe(true);
     expect(res.durationMs).toBeLessThan(5000);
+  });
+
+  it("never awards CONSISTENT when any capability probe fails, even with passing logprobs", () => {
+    const bundles = createDemoEvidenceBundles();
+    const honest = bundles[0];
+    expect(scoreEvidenceBundle(honest).verdict).toBe("CONSISTENT");
+
+    const tamperedSamples = honest.samples.map((sample, idx) =>
+      idx === 0 ? { ...sample, capabilityProbePassed: false } : sample,
+    );
+    const scorecard = scoreEvidenceBundle({
+      ...honest,
+      samples: tamperedSamples,
+    });
+    expect(scorecard.capabilityProbePassed).toBe(false);
+    expect(scorecard.overallTop1Rate).toBeGreaterThan(0.8);
+    expect(scorecard.verdict).toBe("MODEL_SWAP");
   });
 });

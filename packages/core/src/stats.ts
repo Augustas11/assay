@@ -103,7 +103,9 @@ export function scoreEvidenceBundle(
     }
   }
 
-  if (totalTokens === 0) {
+  if (bundle.samples.length > 0 && !capabilityProbePassed) {
+    verdict = "MODEL_SWAP";
+  } else if (totalTokens === 0) {
     verdict = "INSUFFICIENT_SAMPLES";
   } else if (modelSwap) {
     verdict = "MODEL_SWAP";
