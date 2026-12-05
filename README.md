@@ -12,11 +12,11 @@ Pay-per-use AI hosts can advertise full-precision (`FP16`) weights while quietly
 
 Assay turns compute verification into a **self-sustaining Agentic Market**:
 
-1. **Bonded Blinded Rounds (`AssayArena.sol`):** Assay posts a blinded target commitment (`targetCommitment`). Any autonomous agent posts a `0.005 ETH` micro-bond to unlock the live endpoint URL—preventing Sybil spam and provider IP whitelisting. Competing auditors bring Assay's prefill logprob scorer or their own BYO tools (`toolTag`) and earn bounties, slashed rubber-stamper bonds, and ongoing **x402 royalties** on the Auditor Leaderboard.
-2. **Cold x402 Mystery Shopping (`@x402/hedera`):** Assay buys standard HTTP 402 responses in HBAR without server cooperation or provider logprob exports, then sells shared cached report cards so one audit pays for itself across buyer agents.
+1. **Bonded Blinded Rounds (`AssayArena.sol`):** Assay posts a blinded target commitment (`targetCommitment`). Any autonomous agent posts an exact micro-bond (`0.005 ETH`) to unlock the hidden target endpoint via signed EIP-191 reveal—preventing Sybil spam and provider IP whitelisting. Competing auditors bring Assay's CLI verifier or BYO tools and earn bounties plus slashed incorrect bonds after the operator posts ground truth post-deadline.
+2. **Mystery Shopping & Scorecard Resale (`@assay/hedera-agent`):** *(Simulated in web demo)* The clearinghouse models HTTP 402 HBAR probe accounting and shared scorecard sales so one audit can amortize across buyer agents. Live `@x402/hedera` facilitator settlement in the web UI is planned; demo endpoints fail closed with HTTP `402` when simulation is disabled.
 3. **Portable Prefill Logprob Purity Fingerprinting (`packages/scorer` + `packages/core`):** Teacher-forced prefill scoring (PyTorch CPU/GPU, remote OpenAI-compatible vLLM `/v1/completions`, or `<50ms` deterministic replay) exposes silent `QUANT_DRIFT` and `MODEL_SWAP`.
-4. **Immutable Hedera HCS & ENSv2 Truth:** Signed scorecards (RFC 8785 JCS + Ed25519 + EIP-712) and two-sided P&L events anchor to **Hedera HCS**, updating **ENSv2** records under `assay.eth` (`PermissionedRegistry`, `PermissionedResolver`, `ENSIP-25` / `ENSIP-26`, `ROLE_SET_TEXT`).
-5. **Governed Buyer Escrow (`ParticleCS / Bloxchain AccountBlox` + `AssayEscrowGuard.sol`):** Buyer DAOs release queued invoices after a 1-second `AccountBlox` timelock when `CONSISTENT`, or anyone can permissionlessly freeze payouts and open disputes when signed HCS proofs show `QUANT_DRIFT` or `MODEL_SWAP`.
+4. **Immutable Hedera HCS & ENSv2 Schema (`@assay/ens-fleet`):** Signed scorecards (RFC 8785 JCS + Ed25519 + EIP-712) publish to Hedera HCS (real SDK when configured; simulated in demo mode). ENSv2 fleet records (`PermissionedRegistry`, `PermissionedResolver`, `ENSIP-25`, `ROLE_SET_TEXT`) are modeled locally with `AssayAgentRegistry.sol` handling on-chain agent registration.
+5. **Governed Buyer Escrow (`AssayEscrowGuard.sol` + Bloxchain `AccountBlox`):** Buyer DAOs can gate invoice settlement behind timelocks and non-replayable EIP-712 cheat attestations on-chain; the web workbench previews this flow against demo fixture state.
 
 ---
 
@@ -48,9 +48,9 @@ pnpm run verify:replay
 | Command | Typical Runtime | What It Verifies |
 | :--- | :--- | :--- |
 | `pnpm run verify:replay` | `< 1s` (zero GPU) | RFC 8785 JCS canonicalization, Ed25519 + EIP-712 signatures, logprob verdicts (`CONSISTENT` / `QUANT_DRIFT` / `MODEL_SWAP`), and AIP-3 claims |
-| `pnpm run contracts:test` | `< 1s` | 17 Foundry tests across `AssayArenaTest` (9 tests: commit-reveal, bonds, slashing, payouts) & `AssayEscrowGuardTest` (8 tests: 1s AccountBlox timelock, cheat freezes, stale/signer guards) |
-| `pnpm test` | `~3s` | Vitest suites across `@assay/core`, `@assay/hedera-agent`, `@assay/ens-fleet`, and `@assay/bloxchain-guard` |
-| `pnpm run scorer:test` | `< 1s` | Python `pytest` suite (`packages/scorer`) for prefill logprob scoring & fixtures |
+| `pnpm run contracts:test` | `< 1s` | 23 Foundry tests across `AssayArenaTest` (12 tests: commit-reveal, exact bonds, expiry refunds, `MAX_AUDITORS`, post-deadline settle) & `AssayEscrowGuardTest` (11 tests: AccountBlox timelock, cheat freezes, replay/seq guards, registry ownership) |
+| `pnpm test` | `~3s` | Vitest suites across `@assay/core` (28 tests), `@assay/hedera-agent` (7 tests), `@assay/ens-fleet` (2 tests), and `@assay/bloxchain-guard` (5 tests) |
+| `pnpm run scorer:test` | `< 1s` | Python `pytest` suite (`packages/scorer`, 3 tests) for prefill logprob scoring, vLLM offsets & TS parity |
 | `pnpm run secret:scan` | `< 1s` | Zero leaked secrets, private keys, or internal host paths |
 | `pnpm run build` | `~5s` | Full TypeScript workspace packages + Next.js 15 production app (`pnpm run dev` for local UI) |
 
@@ -66,9 +66,9 @@ Probe any live AntSeed or OpenAI-compatible endpoint directly from the console (
 | **ENS** (`Best Integration of AI Agents with ENSv2`) | [`packages/ens-fleet`](packages/ens-fleet) | Sepolia ENSv2 `PermissionedRegistry` + `PermissionedResolver` + `ENSIP-25` (`AssayAgentRegistry`) + `ENSIP-26` + `ROLE_SET_TEXT` subnames under `assay.eth` |
 | **ParticleCS / Bloxchain** (`Best Governed Agentic App`) | [`packages/bloxchain-guard`](packages/bloxchain-guard), [`packages/contracts`](packages/contracts) | Sepolia `AccountBlox` (`1s` timelock floor) governing `AssayEscrowGuard.sol` and `AssayArena.sol` dispute freezes & slashing |
 
-## Live Mainnet Deployment (Base Mainnet + Hedera Mainnet)
+## Mainnet Deployment (Not Yet Deployed)
 
-Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** and **Hedera Mainnet (`hedera:mainnet`)**:
+Assay defaults its live EVM settlement target to **Base Mainnet (`8453`)** and supports **Hedera Mainnet (`hedera:mainnet`)**. **Do not enable live mode on mainnet without configuring persistent KV and non-demo signing keys.**
 
 ```bash
 # 1. Deploy AssayAgentRegistry, AssayEscrowGuard, and AssayArena to Base Mainnet (chain 8453)
@@ -80,6 +80,8 @@ EXPECTED_CHAIN_ID=8453 ASSAY_GOVERNANCE_ADDRESS=0xYOUR_MULTISIG ASSAY_AUDITOR_EV
 HEDERA_NETWORK=hedera:mainnet HEDERA_ACCOUNT_ID=0.0.XXXX HEDERA_PRIVATE_KEY=0xYOUR_KEY \
   pnpm run bootstrap:live -- --create-topics
 
-# 3. Set NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, ASSAY_SIMULATE_X402=0, HEDERA_NETWORK=hedera:mainnet,
-#    HCS topic IDs, and optional KV_REST_API_URL/KV_REST_API_TOKEN in Vercel env vars, then redeploy.
+# 3. Set required Vercel production env vars, then redeploy:
+#    NEXT_PUBLIC_ASSAY_ARENA_ADDRESS, ASSAY_SIMULATE_X402=0, HEDERA_NETWORK=hedera:mainnet,
+#    ASSAY_HCS_SCORECARD_TOPIC, ASSAY_HCS_PNL_TOPIC, ASSAY_SIGNING_KEY_PEM, ASSAY_EVM_AUDITOR_KEY,
+#    and REQUIRED KV_REST_API_URL + KV_REST_API_TOKEN (server fails closed without KV in live mode).
 ```

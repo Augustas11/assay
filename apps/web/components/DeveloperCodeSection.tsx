@@ -8,70 +8,67 @@ const TABS = [
     id: "arena",
     label: "Enter an arena round",
     tag: "TypeScript",
-    code: `// Stake 0.005 ETH to reveal Round #04 and submit a verdict from your tool
-await arena.write.postBondToEnter([4n], { value: parseEther("0.005") });
+    code: `// 1. Stake 0.005 ETH on AssayArena.sol, then sign an EIP-191 reveal request
+await arena.write.postBondToEnter([1n], { value: parseEther("0.005") });
 
-const endpoint = await assay.getRevealedTarget(4);
-const verdict = await myVerifier(endpoint); // Assay CLI or your own probe
+const sig = await wallet.signMessage({ message: \`assay-reveal:\${chainId}:\${arenaAddr}:1:\${addr}:\${nonce}:\${expiry}\` });
+const { endpointUrl } = await fetch("/api/arena/reveal", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ roundId: 1, address: addr, nonce, expiry, signature: sig }),
+}).then((r) => r.json());
 
-await arena.write.submitVerdict([
-  4n,
-  verdict.code, // 1=CONSISTENT, 2=QUANT_DRIFT, 3=MODEL_SWAP
-  verdict.scorecardSha,
-  "byo-vllm-probe",
-]);`,
+// 2. Audit via Assay CLI or BYO tool, then submit scorecardSha256 on-chain
+await arena.write.submitVerdict([1n, verdictCode, scorecardSha256, "assay-prefill-cli"]);`,
   },
   {
     id: "scorer",
     label: "Score any model endpoint",
     tag: "Python",
-    code: `from assay_scorer.prefill import PrefillScorer
+    code: `from assay_scorer.prefill import PrefillScorer, score_evidence_bundle
 
-# Runs on PyTorch CPU/GPU, remote vLLM (/v1/completions), or replay
-scorer = PrefillScorer(backend="openai_vllm", base_url=target_url)
-trace = scorer.score_samples(
-    claimed_model="Qwen/Qwen2.5-1.5B-Instruct",
-    prompts=audit_prompts,
+# Runs on PyTorch CPU/GPU, remote vLLM (/v1/completions), or offline replay
+scorer = PrefillScorer(
+    backend="openai_vllm",
+    model_id="Qwen/Qwen2.5-1.5B-Instruct",
+    vllm_url=reference_completions_url,
 )
-print(trace.verdict, trace.top1_rate, trace.mean_logprob)`,
+tokens = scorer.score_pair_openai_vllm(prompt=probe_prompt, response=seller_text)
+result = score_evidence_bundle({**bundle, "samples": [{**sample, "tokens": tokens}]})
+print(result["verdict"], result["overallTop1Rate"], result["overallMeanLogprob"])`,
   },
   {
     id: "buyer",
     label: "Check before paying",
-    tag: "x402 + ENSv2",
-    code: `import { wrapFetchWithPayment } from "@x402/fetch";
-import { x402Client } from "@x402/core/client";
-import { ExactHederaScheme, createClientHederaSigner } from "@x402/hedera";
-
-const signer = createClientHederaSigner(HEDERA_ID, key, {
-  network: "hedera:testnet",
+    tag: "x402 (Simulated Demo)",
+    code: `// Simulated clearinghouse demo API (live Hedera x402 facilitator integration planned):
+// In simulation mode, /api/buy-scorecard records an amortized P&L entry and returns
+// the signed RFC 8785 JCS + Ed25519/EIP-712 scorecard envelope.
+const res = await fetch("/api/buy-scorecard", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ providerEns: "cutrate-q4.providers.assay.eth" }),
 });
-const client = new x402Client()
-  .register("hedera:testnet", new ExactHederaScheme(signer));
-const payFetch = wrapFetchWithPayment(fetch, client);
-
-// Pay 0.02 HBAR once for a signed scorecard before routing spend
-const res = await payFetch(\`\${ASSAY_API}/scorecards/\${providerEns}\`);
-const { verdict, hcsSequence } = await res.json();`,
+const { result } = await res.json();
+console.log(result.envelope.scorecard.verdict, result.pnlSummary.netProfitHbar);`,
   },
   {
     id: "escrow",
     label: "Freeze cheater payouts",
     tag: "Solidity",
-    code: `// Anyone can freeze queued payouts with a signed cheat attestation
+    code: `// Anyone can freeze queued payouts with a non-replayed signed cheat attestation
 function freezeAndOpenDispute(
     AssayAttestation calldata att,
     bytes calldata sig
 ) external {
-    bool cheat = att.verdict == VERDICT_QUANT_DRIFT
-        || att.verdict == VERDICT_MODEL_SWAP;
-    require(cheat, "Only cheat verdicts freeze");
-    require(_verifySignature(att, sig) == auditorSigner, "Invalid sig");
-
-    ProviderEscrow storage e = escrows[att.providerEnsNode];
-    e.frozen = true;
-    e.queuedSettlementWei = 0;
-    emit ProviderFrozen(att.providerEnsNode, att.verdict, att.scorecardSha256);
+    require(att.verdict == VERDICT_QUANT_DRIFT || att.verdict == VERDICT_MODEL_SWAP, "Only cheat verdicts freeze");
+    require(block.timestamp <= att.windowEnd + maxFreshness, "Attestation stale");
+    require(_verifySignature(att, sig) == auditorSigner, "Invalid auditor sig");
+    bytes32 digest = hashAttestation(att);
+    require(!usedAttestations[digest] && att.hcsSeq > lastAttestationSeq[att.providerEnsNode], "Replay");
+    usedAttestations[digest] = true;
+    lastAttestationSeq[att.providerEnsNode] = att.hcsSeq;
+    emit ProviderFrozen(att.providerEnsNode, att.verdict, att.scorecardSha256, att.hcsTopicId, att.hcsSeq);
 }`,
   },
 ];

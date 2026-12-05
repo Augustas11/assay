@@ -20,6 +20,10 @@ function aip3VerdictClass(verdict: string) {
   return "text-amber-300";
 }
 
+function quoteShellArg(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 export function LiveProbeSection() {
   const [endpointUrl, setEndpointUrl] = useState("");
   const [modelId, setModelId] = useState("Qwen/Qwen2.5-1.5B-Instruct");
@@ -34,11 +38,11 @@ export function LiveProbeSection() {
   const [copiedCli, setCopiedCli] = useState(false);
 
   const cliParts = [
-    `pnpm run probe -- --url ${endpointUrl.trim() || "<provider-url>"}`,
-    `--model ${modelId.trim() || "Qwen/Qwen2.5-1.5B-Instruct"}`,
+    `pnpm run probe -- --url ${quoteShellArg(endpointUrl.trim() || "<provider-url>")}`,
+    `--model ${quoteShellArg(modelId.trim() || "Qwen/Qwen2.5-1.5B-Instruct")}`,
   ];
   if (referenceUrl.trim()) {
-    cliParts.push(`--reference-url ${referenceUrl.trim()}`);
+    cliParts.push(`--reference-url ${quoteShellArg(referenceUrl.trim())}`);
   }
   const cliSnippet = cliParts.join(" ");
 
