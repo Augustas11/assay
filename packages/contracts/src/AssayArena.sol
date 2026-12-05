@@ -9,9 +9,11 @@ contract AssayArena {
     uint8 public constant VERDICT_CONSISTENT = 1;
     uint8 public constant VERDICT_QUANT_DRIFT = 2;
     uint8 public constant VERDICT_MODEL_SWAP = 3;
+    uint64 public constant SETTLE_GRACE = 3 days;
 
     struct AuditRound {
         uint256 roundId;
+        address opener;
         bytes32 targetCommitment;
         string claimedModelId;
         uint256 bondWei;
@@ -43,6 +45,7 @@ contract AssayArena {
     }
 
     address public governance;
+    address public pendingGovernance;
     uint256 public nextRoundId = 1;
 
     mapping(uint256 => AuditRound) internal rounds;
@@ -73,7 +76,14 @@ contract AssayArena {
         uint256 winnerCount,
         uint256 slashedCount
     );
+    event RoundRefunded(
+        uint256 indexed roundId,
+        uint256 refundedAuditors,
+        uint256 refundedBountyWei
+    );
     event RewardsClaimed(address indexed recipient, uint256 amountWei);
+    event GovernanceTransferInitiated(address indexed currentGovernance, address indexed pendingGovernance);
+    event GovernanceTransferred(address indexed previousGovernance, address indexed newGovernance);
 
     modifier onlyGovernance() {
         require(msg.sender == governance, "Only governance");
@@ -98,6 +108,7 @@ contract AssayArena {
         roundId = nextRoundId++;
         AuditRound storage r = rounds[roundId];
         r.roundId = roundId;
+        r.opener = msg.sender;
         r.targetCommitment = targetCommitment;
         r.claimedModelId = claimedModelId;
         r.bondWei = bondWei;
@@ -203,6 +214,44 @@ contract AssayArena {
         r.revealedTargetEns = revealedTargetEns;
 
         emit RoundSettled(roundId, groundTruthVerdict, revealedTargetEns, winnerCount, slashedCount);
+    }
+
+    /// @notice Permissionless escape hatch if governance fails to settle a round before deadline + SETTLE_GRACE.
+    function refundExpiredRound(uint256 roundId) external {
+        AuditRound storage r = rounds[roundId];
+        require(r.roundId != 0, "Unknown round");
+        require(!r.settled, "Round settled");
+        require(block.timestamp > r.commitDeadline + SETTLE_GRACE, "Grace period active");
+
+        r.settled = true;
+        uint256 len = r.bondedAuditors.length;
+        for (uint256 i = 0; i < len; i++) {
+            address auditor = r.bondedAuditors[i];
+            AuditorSubmission storage sub = submissions[roundId][auditor];
+            if (sub.bonded && sub.bondDeposited > 0) {
+                uint256 deposit = sub.bondDeposited;
+                sub.bondDeposited = 0;
+                claimableRewards[auditor] += deposit;
+            }
+        }
+        if (r.bountyPoolWei > 0) {
+            claimableRewards[r.opener] += r.bountyPoolWei;
+        }
+        emit RoundRefunded(roundId, len, r.bountyPoolWei);
+    }
+
+    function transferGovernance(address newGov) external onlyGovernance {
+        require(newGov != address(0), "Zero governance");
+        pendingGovernance = newGov;
+        emit GovernanceTransferInitiated(governance, newGov);
+    }
+
+    function acceptGovernance() external {
+        require(msg.sender == pendingGovernance, "Not pending governance");
+        address prev = governance;
+        governance = pendingGovernance;
+        pendingGovernance = address(0);
+        emit GovernanceTransferred(prev, governance);
     }
 
     function _tallySubmissions(

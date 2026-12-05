@@ -198,4 +198,47 @@ contract AssayArenaTest {
         (, , uint32 slashedCount, ) = arena.leaderboardStats(rubberstampBot);
         require(slashedCount == 1, "Non-submitter should be slashed");
     }
+
+    function test_RefundExpiredRoundReturnsBondsAndBountyPermissionlessly() public {
+        uint256 roundId = _openDefaultRound();
+
+        vm.prank(agentOne);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+        vm.prank(agentTwo);
+        arena.postBondToEnter{value: 0.005 ether}(roundId);
+
+        // Before deadline + 3d grace -> revert
+        vm.warp(block.timestamp + 2 hours);
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Grace period active"));
+        arena.refundExpiredRound(roundId);
+
+        // After 1h duration + 3d grace -> anyone can trigger refund
+        vm.warp(block.timestamp + 3 days + 1);
+        vm.prank(agentOne);
+        arena.refundExpiredRound(roundId);
+
+        require(arena.claimableRewards(agentOne) == 0.005 ether, "Agent 1 bond must refund");
+        require(arena.claimableRewards(agentTwo) == 0.005 ether, "Agent 2 bond must refund");
+        require(arena.claimableRewards(governance) == 0.1 ether, "Bounty must refund to opener");
+
+        uint256 beforeBal = agentOne.balance;
+        vm.prank(agentOne);
+        arena.claimRewards();
+        require(agentOne.balance == beforeBal + 0.005 ether, "Claim after expiry failed");
+    }
+
+    function test_ArenaTwoStepGovernanceTransfer() public {
+        address newGov = address(0x9999);
+        vm.prank(governance);
+        arena.transferGovernance(newGov);
+
+        vm.prank(agentOne);
+        vm.expectRevert(bytes("Not pending governance"));
+        arena.acceptGovernance();
+
+        vm.prank(newGov);
+        arena.acceptGovernance();
+        require(arena.governance() == newGov, "Arena governance must rotate");
+    }
 }
