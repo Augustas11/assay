@@ -15,7 +15,7 @@
     "probe:build": "pnpm --filter @assay/core build && node packages/core/dist/probe-cli.js",
     "contracts:test": "cd packages/contracts && forge test -vv",
     "deploy:base": "cd packages/contracts && forge script script/DeployAssay.s.sol:DeployAssay --rpc-url ${BASE_RPC_URL:-https://mainnet.base.org} --broadcast",
-    "deploy:sepolia": "cd packages/contracts && forge script script/DeploySepolia.s.sol:DeploySepolia --rpc-url $SEPOLIA_RPC_URL --broadcast",
+    "deploy:sepolia": "cd packages/contracts && EXPECTED_CHAIN_ID=${EXPECTED_CHAIN_ID:-84532} forge script script/DeployAssay.s.sol:DeployAssay --rpc-url ${BASE_SEPOLIA_RPC_URL:-https://sepolia.base.org} --broadcast",
     "bootstrap:live": "pnpm --filter @assay/hedera-agent build && node scripts/bootstrap-live.mjs",
     "scorer:test": "cd packages/scorer && uv run pytest",
     "secret:scan": "node scripts/secret-scan.mjs",

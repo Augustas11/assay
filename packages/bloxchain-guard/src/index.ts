@@ -40,6 +40,8 @@ export const BLOXCHAIN_SEPOLIA_ADDRESSES = {
 } as const;
 
 export const ASSAY_ESCROW_GUARD_ABI = parseAbi([
+  "function setPayoutRecipient(bytes32 providerEnsNode, address payoutRecipient) external",
+  "function depositEscrow(bytes32 providerEnsNode, address payoutRecipient) external payable",
   "function queueBatchSettlement(bytes32 providerEnsNode, uint256 amountWei, uint64 timelockSec) external",
   "function cancelQueuedSettlement(bytes32 providerEnsNode) external",
   "function releaseBatchSettlement((bytes32 providerEnsNode, bytes32 modelIdHash, bytes32 artifactSha256, uint16 top1RateBps, int32 meanLogprobScaled, uint8 verdict, string hcsTopicId, uint64 hcsSeq, bytes32 scorecardSha256, uint64 windowEnd) attestation, bytes signature) external",

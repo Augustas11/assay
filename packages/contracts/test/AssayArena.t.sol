@@ -223,12 +223,20 @@ contract AssayArenaTest {
     function test_OpenRoundEnforcesBondAndBountyCaps() public {
         bytes32 commitment = keccak256(abi.encode(REVEALED_ENS, REVEALED_URL, REVEAL_SALT));
         vm.prank(governance);
+        vm.expectRevert(bytes("Bond below minimum"));
+        arena.openRound{value: 0.01 ether}(commitment, "m", 1 wei, uint64(1 hours));
+
+        vm.prank(governance);
         vm.expectRevert(bytes("Bond exceeds cap"));
         arena.openRound{value: 0.01 ether}(commitment, "m", 0.002 ether, uint64(1 hours));
 
         vm.prank(governance);
         vm.expectRevert(bytes("Bounty exceeds cap"));
         arena.openRound{value: 0.02 ether}(commitment, "m", 0.001 ether, uint64(1 hours));
+
+        vm.prank(governance);
+        vm.expectRevert(bytes("Invalid duration"));
+        arena.openRound{value: 0.01 ether}(commitment, "m", 0.001 ether, uint64(31 days));
     }
 
     function test_EarlySettleBeforeDeadlineRevertsAndMaxAuditorsEnforced() public {

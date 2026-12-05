@@ -10,7 +10,9 @@ contract AssayArena {
     uint8 public constant VERDICT_QUANT_DRIFT = 2;
     uint8 public constant VERDICT_MODEL_SWAP = 3;
     uint64 public constant SETTLE_GRACE = 3 days;
+    uint64 public constant MAX_DURATION_SEC = 30 days;
     uint256 public constant MAX_AUDITORS = 128;
+    uint256 public constant MIN_BOND_WEI = 0.0001 ether;
     uint256 public constant MAX_BOND_WEI = 0.001 ether;
     uint256 public constant MAX_BOUNTY_WEI = 0.01 ether;
 
@@ -105,10 +107,10 @@ contract AssayArena {
         uint64 durationSec
     ) external payable onlyGovernance returns (uint256 roundId) {
         require(targetCommitment != bytes32(0), "Invalid commitment");
-        require(bondWei > 0, "Zero bond");
+        require(bondWei >= MIN_BOND_WEI, "Bond below minimum");
         require(bondWei <= MAX_BOND_WEI, "Bond exceeds cap");
         require(msg.value <= MAX_BOUNTY_WEI, "Bounty exceeds cap");
-        require(durationSec > 0, "Zero duration");
+        require(durationSec > 0 && durationSec <= MAX_DURATION_SEC, "Invalid duration");
 
         roundId = nextRoundId++;
         AuditRound storage r = rounds[roundId];

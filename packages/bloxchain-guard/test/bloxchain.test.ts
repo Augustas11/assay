@@ -33,6 +33,7 @@ async function withMockRpc(
   fn: (rpcUrl: string) => Promise<void>,
 ) {
   const server = http.createServer((req, res) => {
+    res.setHeader("Connection", "close");
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
@@ -50,11 +51,13 @@ async function withMockRpc(
     });
   });
 
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   try {
     await fn(`http://127.0.0.1:${port}`);
   } finally {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }

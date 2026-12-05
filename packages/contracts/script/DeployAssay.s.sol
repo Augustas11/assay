@@ -18,8 +18,20 @@ interface VmDeploy {
 contract DeployAssay {
     VmDeploy internal constant vm = VmDeploy(address(uint160(uint256(keccak256("hevm cheat code")))));
 
-    address internal constant ANVIL_DEFAULT_0 = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
-    address internal constant ANVIL_DEFAULT_1 = 0x70997970C51812dc3A010C7d01b50e0d17dc79C8;
+    function _isAnvilDefault(address addr) internal pure returns (bool) {
+        return (
+            addr == 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 ||
+            addr == 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 ||
+            addr == 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC ||
+            addr == 0x90F79bf6EB2c4f870365E785982E1f101E93b906 ||
+            addr == 0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65 ||
+            addr == 0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc ||
+            addr == 0x976EA74026E726554dB657fA54763abd0C3a0aa9 ||
+            addr == 0x14dC79964da2C08b23698B3D3cc7Ca32193d9955 ||
+            addr == 0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f ||
+            addr == 0xa0Ee7A142d267C1f36714E4a8F75612F20a79720
+        );
+    }
 
     function run() external returns (address registryAddr, address guardAddr, address arenaAddr) {
         uint256 expectedChainId = vm.envUint("EXPECTED_CHAIN_ID");
@@ -32,11 +44,14 @@ contract DeployAssay {
         address auditorSigner = vm.envAddress("ASSAY_AUDITOR_EVM_ADDRESS");
         require(auditorSigner != address(0), "Zero auditor signer");
         if (block.chainid != 31337) {
-            require(governance.code.length > 0, "Governance must be smart account/multisig on live networks");
+            bytes memory govCode = governance.code;
+            require(govCode.length > 0, "Governance must be smart account/multisig on live networks");
             require(
-                auditorSigner != ANVIL_DEFAULT_0 && auditorSigner != ANVIL_DEFAULT_1,
-                "Reject default test signer on live networks"
+                !(govCode.length == 23 && govCode[0] == 0xef && govCode[1] == 0x01 && govCode[2] == 0x00),
+                "Governance cannot be an EIP-7702 delegated EOA"
             );
+            require(!_isAnvilDefault(governance), "Reject default test governance on live networks");
+            require(!_isAnvilDefault(auditorSigner), "Reject default test signer on live networks");
         }
 
         vm.startBroadcast();
