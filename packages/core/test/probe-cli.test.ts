@@ -273,6 +273,21 @@ describe("Assay standalone CLI", () => {
         expect(verifyUnpinnedJson.trustPinned).toBe(false);
         expect(verifyUnpinnedJson.selfConsistentOnly).toBe(true);
 
+        // Offline verify succeeds with inline PEM via space syntax (`--pubkey "-----BEGIN ...`) (P2-1)
+        const verifyInlinePem = await runCli([
+          "verify",
+          outPath,
+          "--pubkey",
+          keypair.publicKeyPem,
+          "--eip712-chain-id",
+          "8453",
+          "--eip712-contract",
+          eip712Contract,
+          "--json",
+        ]);
+        expect(verifyInlinePem.code).toBe(0);
+        expect(JSON.parse(verifyInlinePem.stdout).verified).toBe(true);
+
         // Offline verify succeeds when pinned to expected public key + matching EIP-712 domain
         const verifyOk = await runCli([
           "verify",
@@ -642,6 +657,43 @@ describe("Assay standalone CLI", () => {
         expect(fullParsed.scorecard.verdict).toBe("CONSISTENT");
         expect(fullParsed.scorecard.probeIds).toHaveLength(8);
         expect(typeof fullParsed.scorecard.auditSeed).toBe("number");
+
+        // P0 regression: --probes-file WITHOUT expectedSubstrings must NOT fail capability check as MODEL_SWAP on honest sellers
+        const noSubstringProbesPath = join(workDir, "probes-no-substrings.json");
+        writeFileSync(
+          noSubstringProbesPath,
+          JSON.stringify([
+            { id: "np-1", prompt: "Compute gcd(84, 30)." },
+            { id: "np-2", prompt: "What is the time complexity of binary search?" },
+            { id: "np-3", prompt: "Compute 13 << 2." },
+            { id: "np-4", prompt: "Explain TCP three-way handshake." },
+            { id: "np-5", prompt: "Explain MVCC isolation." },
+            { id: "np-6", prompt: "Explain ephemeral Diffie-Hellman secrecy." },
+            { id: "np-7", prompt: "Explain Raft leader quorum." },
+            { id: "np-8", prompt: "Explain Static Single Assignment phi nodes." },
+          ]),
+          "utf8",
+        );
+        const noSubRun = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--probes-file",
+          noSubstringProbesPath,
+          "--fail-on-diff",
+          "--json",
+        ]);
+        expect(noSubRun.code).toBe(0);
+        const noSubParsed = JSON.parse(noSubRun.stdout) as {
+          verdict: string;
+          scorecard: { verdict: string; capabilityProbePassed: boolean };
+        };
+        expect(noSubParsed.verdict).toBe("SAME");
+        expect(noSubParsed.scorecard.verdict).toBe("CONSISTENT");
+        expect(noSubParsed.scorecard.capabilityProbePassed).toBe(true);
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });

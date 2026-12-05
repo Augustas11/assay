@@ -47,14 +47,21 @@ Assay probes both endpoints sequentially (`--concurrency 1`):
   ```bash
   node packages/core/dist/probe-cli.js --targets ./sellers.txt --model zai-org/glm-5.3-flash-uncensored --reference-url https://ref.example/v1 --fail-on-diff --json
   ```
-- **Verify a saved scorecard offline (`verify`):**
+- **Custom/private probe bank (`--probes-file`):**
+  Supply a JSON array of `{ "id": "...", "prompt": "...", "expectedSubstrings"?: [...] }` (minimum 8 total probes, 6 open-ended, to earn `CONSISTENT`; required when signing with `--eip712-key`):
   ```bash
-  node packages/core/dist/probe-cli.js verify ./seller-1.json
+  node packages/core/dist/probe-cli.js --url https://seller.example/v1 --model Qwen/Qwen2.5-1.5B-Instruct --reference-url https://ref.example/v1 --probes-file ./probes.json --sample-probes 8 --out ./seller-1.json --json
+  ```
+- **Verify a saved scorecard offline (`verify` — always pin `--pubkey` or `--expected-signer`):**
+  ```bash
+  node packages/core/dist/probe-cli.js verify ./seller-1.json --pubkey ./auditor.pub.pem
+  # Or pin EIP-712 signer + domain:
+  node packages/core/dist/probe-cli.js verify ./seller-1.json --expected-signer 0x... --eip712-chain-id 8453 --eip712-contract 0x... --json
   ```
 - **CI / Agent automation flags:**
   - `--json` writes clean structured JSON on BOTH success and error (`{ "ok": false, "code": "...", "error": "..." }`) to `stdout`.
   - `--fail-on-diff` returns semantic exit codes: `0=SAME`, `2=DIFF`, `3=UNDETERMINED`, `1=runtime/argument error`.
-  - `--signing-key <pem-file>` pins a persistent Ed25519 auditor keypair instead of generating an ephemeral key; `--eip712-key <0x-hex>` attaches an `AssayEscrowGuard` EIP-712 signature.
+  - `--signing-key <pem-file>` pins a persistent Ed25519 auditor keypair instead of generating an ephemeral key; `--eip712-key <0x-hex>` attaches an `AssayEscrowGuard` EIP-712 signature (requires `--probes-file`, `--eip712-chain-id`, and `--eip712-contract`).
 
 ---
 

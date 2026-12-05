@@ -127,7 +127,8 @@ function tokenizeArgv(argv: string[]): Array<{ flag: string; inlineVal?: string;
   for (const token of argv) {
     if (token === "--") continue;
     const isNegativeNum = /^-\d+(?:\.\d+)?$/.test(token);
-    if (token.startsWith("--")) {
+    const isPemBlock = token.startsWith("-----BEGIN ");
+    if (token.startsWith("--") && !isPemBlock) {
       const eqIdx = token.indexOf("=");
       if (eqIdx !== -1) {
         out.push({
@@ -138,7 +139,7 @@ function tokenizeArgv(argv: string[]): Array<{ flag: string; inlineVal?: string;
       } else {
         out.push({ flag: token, isPositional: false });
       }
-    } else if (token.startsWith("-") && token.length > 1 && !isNegativeNum) {
+    } else if (token.startsWith("-") && token.length > 1 && !isNegativeNum && !isPemBlock) {
       out.push({ flag: token, isPositional: false });
     } else {
       out.push({ flag: token, isPositional: true });
@@ -534,7 +535,8 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       `Assay CLI v${ASSAY_CLI_VERSION}`,
       "Usage:",
       "  assay [probe] --url <url> --model <id> [options]",
-      "  assay verify <scorecard.json> [--expected-ens <ens>] [--expected-model <id>] [--json]",
+      "  assay verify <scorecard.json> --pubkey <pem> [--expected-ens <ens>] [--expected-model <id>] [--json]",
+      "  assay verify <scorecard.json> --expected-signer <0x-addr> --eip712-chain-id <n> --eip712-contract <0x-addr> [--json]",
       "  node packages/core/dist/probe-cli.js ...   (or: pnpm -s run probe -- ...)",
       "",
       "Probe Options:",
@@ -548,7 +550,7 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --no-calibrate                Skip second reference pass in differential mode (use static 80%/45% cutoffs)",
       "  --save-reference <path>       Save differential reference responses & calibration to JSON cache file",
       "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
-      "  --probes-file <path>          Custom/private JSON probe pool (required with --eip712-key unless --allow-public-probes)",
+      "  --probes-file <path>          Custom JSON array of { id, prompt, expectedSubstrings?, includeInDifferential? } (>= 8 probes for CONSISTENT; required with --eip712-key)",
       "  --allow-public-probes         Dev/test only: allow EIP-712 attestation using the public 9-probe bank",
       "  --sample-probes <n>           Sample n probes from the active probe pool (rotates probe subset)",
       "  --probe-seed <int>            Optional PRNG seed for reproducible probe shuffling/sampling",

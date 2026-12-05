@@ -398,6 +398,7 @@ function matchesExpectedSubstring(
   response: string,
   expectedSubstrings: string[],
 ): boolean {
+  if (expectedSubstrings.length === 0) return true;
   const lowerResp = response.toLowerCase();
   return expectedSubstrings.some((needle) => {
     if (/^\d+$/.test(needle)) {
