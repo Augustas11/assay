@@ -1,0 +1,569 @@
+import {
+  buildEip712Attestation,
+  buildViralReceiptCard,
+  createDemoEvidenceBundles,
+  DEMO_AUDITOR_EVM_KEY,
+  generateEd25519Keypair,
+  scoreEvidenceBundle,
+  sha256Hex,
+  signScorecardEd25519,
+  signScorecardEip712,
+  type EvidenceBundle,
+  type SignedScorecardEnvelope,
+  type ViralReceiptCard,
+} from "@assay/core";
+import {
+  applyScorecardToEnsNode,
+  createInitialEnsFleet,
+  type EnsFleetNode,
+} from "@assay/ens-fleet";
+import {
+  createInitialEscrowStates,
+  evaluateWatchdogAction,
+  getAssayBloxchainPolicy,
+  type ProviderEscrowView,
+} from "@assay/bloxchain-guard";
+import { HederaAuditLedger, type HcsLedgerMessage, type PnLSummary } from "./hcs.js";
+import { buildHederaX402Challenge, simulateX402Settlement } from "./x402.js";
+
+export type ArenaVerdict = "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
+
+export interface ArenaEntry {
+  auditorEns: string;
+  toolTag: string;
+  status: "BONDED" | "REWARDED" | "SLASHED";
+  verdict: ArenaVerdict | null;
+  latencyMs: number;
+  payoutHbar: number;
+}
+
+export interface ArenaRoundState {
+  roundId: number;
+  status: "SEALED" | "REVEALED" | "SETTLED";
+  targetCommitment: string;
+  claimedModelId: string;
+  bondEth: string;
+  bountyPoolHbar: number;
+  revealedTargetEns: string | null;
+  revealedEndpoint: string | null;
+  groundTruthVerdict: ArenaVerdict | null;
+  settlementNote: string | null;
+  entries: ArenaEntry[];
+}
+
+export interface AuditorLeaderboardRow {
+  auditorEns: string;
+  toolTag: string;
+  roundsEntered: number;
+  accurateVerdicts: number;
+  slashedCount: number;
+  accuracyPct: number;
+  x402RoyaltiesHbar: number;
+  earnedHbar: number;
+  lastRoundStatus: "BONDED" | "REWARDED" | "SLASHED" | "IDLE";
+}
+
+export interface AssayClearinghouseState {
+  auditorEns: string;
+  simulateMode: boolean;
+  providers: string[];
+  bundles: Record<string, EvidenceBundle>;
+  scorecards: Record<string, SignedScorecardEnvelope>;
+  viralCards: Record<string, ViralReceiptCard>;
+  ensFleet: Record<string, EnsFleetNode>;
+  escrows: Record<string, ProviderEscrowView>;
+  bloxchainPolicy: ReturnType<typeof getAssayBloxchainPolicy>;
+  hcsMessages: HcsLedgerMessage[];
+  pnlSummary: PnLSummary;
+  arenaRound: ArenaRoundState;
+  leaderboard: AuditorLeaderboardRow[];
+}
+
+const TARGET_PROVIDER_ENS = "cutrate-q4.providers.assay.eth";
+const TARGET_ENDPOINT_URL = "https://target-04.assay.example/v1/chat/completions";
+const TARGET_COMMITMENT = sha256Hex(
+  `${TARGET_PROVIDER_ENS}|https://target-04.assay.example/v1|round-4-salt`,
+);
+
+function createInitialArenaRound(): ArenaRoundState {
+  return {
+    roundId: 4,
+    status: "SEALED",
+    targetCommitment: TARGET_COMMITMENT,
+    claimedModelId: "Qwen/Qwen2.5-1.5B-Instruct (FP16)",
+    bondEth: "0.005",
+    bountyPoolHbar: 42.0,
+    revealedTargetEns: null,
+    revealedEndpoint: null,
+    groundTruthVerdict: null,
+    settlementNote: null,
+    entries: [
+      {
+        auditorEns: "sentinel.auditors.assay.eth",
+        toolTag: "assay-prefill-cli",
+        status: "BONDED",
+        verdict: "QUANT_DRIFT",
+        latencyMs: 310,
+        payoutHbar: 0,
+      },
+      {
+        auditorEns: "logit-hawk.eth",
+        toolTag: "byo-vllm-probe",
+        status: "BONDED",
+        verdict: "QUANT_DRIFT",
+        latencyMs: 420,
+        payoutHbar: 0,
+      },
+      {
+        auditorEns: "rubberstamp-bot.eth",
+        toolTag: "byo-trivia-only",
+        status: "BONDED",
+        verdict: "CONSISTENT",
+        latencyMs: 140,
+        payoutHbar: 0,
+      },
+    ],
+  };
+}
+
+function createInitialLeaderboard(): AuditorLeaderboardRow[] {
+  return [
+    {
+      auditorEns: "sentinel.auditors.assay.eth",
+      toolTag: "assay-prefill-cli",
+      roundsEntered: 14,
+      accurateVerdicts: 14,
+      slashedCount: 0,
+      accuracyPct: 100.0,
+      x402RoyaltiesHbar: 18.4,
+      earnedHbar: 112.4,
+      lastRoundStatus: "BONDED",
+    },
+    {
+      auditorEns: "logit-hawk.eth",
+      toolTag: "byo-vllm-probe",
+      roundsEntered: 11,
+      accurateVerdicts: 10,
+      slashedCount: 1,
+      accuracyPct: 90.9,
+      x402RoyaltiesHbar: 9.2,
+      earnedHbar: 78.6,
+      lastRoundStatus: "BONDED",
+    },
+    {
+      auditorEns: "aip3-watcher.eth",
+      toolTag: "byo-aip3-guard",
+      roundsEntered: 9,
+      accurateVerdicts: 7,
+      slashedCount: 2,
+      accuracyPct: 77.8,
+      x402RoyaltiesHbar: 3.1,
+      earnedHbar: 41.5,
+      lastRoundStatus: "IDLE",
+    },
+    {
+      auditorEns: "rubberstamp-bot.eth",
+      toolTag: "byo-trivia-only",
+      roundsEntered: 8,
+      accurateVerdicts: 3,
+      slashedCount: 5,
+      accuracyPct: 37.5,
+      x402RoyaltiesHbar: 0.4,
+      earnedHbar: 6.2,
+      lastRoundStatus: "BONDED",
+    },
+  ];
+}
+
+export class AssayClearinghouse {
+  private readonly edKeys = generateEd25519Keypair();
+  private readonly bundles: Record<string, EvidenceBundle> = {};
+  private readonly scorecards: Record<string, SignedScorecardEnvelope> = {};
+  private readonly viralCards: Record<string, ViralReceiptCard> = {};
+  private ensFleet: Record<string, EnsFleetNode>;
+  private escrows: Record<string, ProviderEscrowView>;
+  private arenaRound: ArenaRoundState;
+  private leaderboard: AuditorLeaderboardRow[];
+  private prevScorecardSha: `0x${string}` =
+    "0x0000000000000000000000000000000000000000000000000000000000000000";
+  public readonly ledger: HederaAuditLedger;
+  public readonly simulateMode: boolean;
+
+  constructor(options: { simulate?: boolean } = {}) {
+    this.simulateMode =
+      options.simulate ?? process.env.ASSAY_SIMULATE_X402 !== "0";
+    this.ledger = new HederaAuditLedger({ simulate: this.simulateMode });
+    this.ensFleet = createInitialEnsFleet();
+    this.escrows = createInitialEscrowStates();
+    this.arenaRound = createInitialArenaRound();
+    this.leaderboard = createInitialLeaderboard();
+
+    for (const bundle of createDemoEvidenceBundles()) {
+      this.bundles[bundle.providerEns] = bundle;
+    }
+  }
+
+  async postArenaBond(
+    auditorEns = "your-agent.auditors.assay.eth",
+    verifierTool = "assay-prefill-cli",
+  ): Promise<{
+    arenaRound: ArenaRoundState;
+    leaderboard: AuditorLeaderboardRow[];
+    hcsMessage: HcsLedgerMessage;
+  }> {
+    const cleanAuditor = auditorEns.trim() || "your-agent.auditors.assay.eth";
+    const cleanTool = verifierTool.trim() || "assay-prefill-cli";
+
+    if (this.arenaRound.status === "SETTLED") {
+      throw new Error("Round already settled; reset round first");
+    }
+
+    const hcsMessage = await this.ledger.recordArenaEvent(
+      "ARENA_BOND",
+      `${cleanAuditor} staked ${this.arenaRound.bondEth} ETH (${cleanTool}) -> revealed ${TARGET_PROVIDER_ENS}`,
+      {
+        roundId: this.arenaRound.roundId,
+        auditorEns: cleanAuditor,
+        toolTag: cleanTool,
+        bondEth: this.arenaRound.bondEth,
+        revealedTargetEns: TARGET_PROVIDER_ENS,
+      },
+    );
+
+    this.arenaRound.status = "REVEALED";
+    this.arenaRound.revealedTargetEns = TARGET_PROVIDER_ENS;
+    this.arenaRound.revealedEndpoint = TARGET_ENDPOINT_URL;
+
+    const existingEntry = this.arenaRound.entries.find(
+      (e) => e.auditorEns === cleanAuditor,
+    );
+    if (existingEntry) {
+      existingEntry.toolTag = cleanTool;
+      existingEntry.status = "BONDED";
+    } else {
+      this.arenaRound.entries.push({
+        auditorEns: cleanAuditor,
+        toolTag: cleanTool,
+        status: "BONDED",
+        verdict: null,
+        latencyMs: 280,
+        payoutHbar: 0,
+      });
+    }
+
+    const existingLeader = this.leaderboard.find(
+      (r) => r.auditorEns === cleanAuditor,
+    );
+    if (existingLeader) {
+      existingLeader.toolTag = cleanTool;
+      existingLeader.lastRoundStatus = "BONDED";
+    } else {
+      this.leaderboard.push({
+        auditorEns: cleanAuditor,
+        toolTag: cleanTool,
+        roundsEntered: 1,
+        accurateVerdicts: 0,
+        slashedCount: 0,
+        accuracyPct: 0,
+        x402RoyaltiesHbar: 0,
+        earnedHbar: 0,
+        lastRoundStatus: "BONDED",
+      });
+    }
+
+    return {
+      arenaRound: this.arenaRound,
+      leaderboard: this.leaderboard,
+      hcsMessage,
+    };
+  }
+
+  async submitArenaVerdict(params: {
+    auditorEns?: string;
+    verifierTool?: string;
+    verdict?: ArenaVerdict;
+    useAssayCli?: boolean;
+  }): Promise<{
+    arenaRound: ArenaRoundState;
+    leaderboard: AuditorLeaderboardRow[];
+    hcsMessage: HcsLedgerMessage;
+  }> {
+    const cleanAuditor =
+      params.auditorEns?.trim() || "your-agent.auditors.assay.eth";
+    const cleanTool =
+      params.verifierTool?.trim() ||
+      (params.useAssayCli !== false ? "assay-prefill-cli" : "byo-custom-agent");
+
+    if (this.arenaRound.status === "SETTLED") {
+      throw new Error("Round already settled; reset round first");
+    }
+
+    if (
+      this.arenaRound.status === "SEALED" ||
+      !this.arenaRound.entries.some((e) => e.auditorEns === cleanAuditor)
+    ) {
+      await this.postArenaBond(cleanAuditor, cleanTool);
+    }
+
+    const useAssayCli = params.useAssayCli ?? true;
+    let submittedVerdict: ArenaVerdict;
+    let latencyMs = 265;
+
+    if (useAssayCli) {
+      const started = Date.now();
+      const probeRes = await this.runMysteryShopperProbe(TARGET_PROVIDER_ENS);
+      latencyMs = Math.max(31, Date.now() - started);
+      const rawVerdict = probeRes.envelope.scorecard.verdict;
+      submittedVerdict =
+        rawVerdict === "CONSISTENT" ||
+        rawVerdict === "QUANT_DRIFT" ||
+        rawVerdict === "MODEL_SWAP"
+          ? rawVerdict
+          : "QUANT_DRIFT";
+    } else {
+      submittedVerdict = params.verdict ?? "QUANT_DRIFT";
+      const targetScorecard = scoreEvidenceBundle(
+        this.bundles[TARGET_PROVIDER_ENS],
+      );
+      if (!this.scorecards[TARGET_PROVIDER_ENS] && targetScorecard) {
+        await this.runMysteryShopperProbe(TARGET_PROVIDER_ENS);
+      }
+    }
+
+    const groundTruth: ArenaVerdict = "QUANT_DRIFT";
+
+    const actorEntry = this.arenaRound.entries.find(
+      (e) => e.auditorEns === cleanAuditor,
+    );
+    if (actorEntry) {
+      actorEntry.toolTag = cleanTool;
+      actorEntry.verdict = submittedVerdict;
+      actorEntry.latencyMs = latencyMs;
+    }
+
+    const winners = this.arenaRound.entries.filter(
+      (e) => e.verdict === groundTruth,
+    );
+    const slashed = this.arenaRound.entries.filter(
+      (e) => e.verdict !== groundTruth,
+    );
+
+    const slashedPoolHbar = slashed.length * 8.0;
+    const totalPoolHbar = this.arenaRound.bountyPoolHbar + slashedPoolHbar;
+    const shareHbar =
+      winners.length > 0
+        ? Number((totalPoolHbar / winners.length).toFixed(2))
+        : 0;
+    const royaltyHbar = winners.length > 0 ? 1.5 : 0;
+
+    for (const entry of this.arenaRound.entries) {
+      const isWinner = entry.verdict === groundTruth;
+      entry.status = isWinner ? "REWARDED" : "SLASHED";
+      entry.payoutHbar = isWinner ? shareHbar : 0;
+
+      const row = this.leaderboard.find((r) => r.auditorEns === entry.auditorEns);
+      if (row) {
+        const isPreseeded =
+          entry.auditorEns === "sentinel.auditors.assay.eth" ||
+          entry.auditorEns === "logit-hawk.eth" ||
+          entry.auditorEns === "rubberstamp-bot.eth";
+        if (isPreseeded) {
+          row.roundsEntered += 1;
+        }
+        if (isWinner) {
+          row.accurateVerdicts += 1;
+          row.x402RoyaltiesHbar = Number(
+            (row.x402RoyaltiesHbar + royaltyHbar).toFixed(2),
+          );
+          row.earnedHbar = Number(
+            (row.earnedHbar + shareHbar + royaltyHbar).toFixed(2),
+          );
+          row.lastRoundStatus = "REWARDED";
+        } else {
+          row.slashedCount += 1;
+          row.lastRoundStatus = "SLASHED";
+        }
+        row.accuracyPct = Number(
+          ((row.accurateVerdicts / Math.max(1, row.roundsEntered)) * 100).toFixed(1),
+        );
+      }
+    }
+
+    this.leaderboard.sort((a, b) => b.earnedHbar - a.earnedHbar);
+
+    const slashedNames = slashed.map((s) => s.auditorEns).join(", ") || "none";
+    const hcsMessage = await this.ledger.recordArenaEvent(
+      "ARENA_SETTLE",
+      `Round #${this.arenaRound.roundId} settled (${groundTruth}): ${winners.length} rewarded (+${shareHbar.toFixed(2)} HBAR), slashed: ${slashedNames}`,
+      {
+        roundId: this.arenaRound.roundId,
+        groundTruthVerdict: groundTruth,
+        winnerCount: winners.length,
+        slashedCount: slashed.length,
+        shareHbar,
+      },
+    );
+
+    this.arenaRound.status = "SETTLED";
+    this.arenaRound.groundTruthVerdict = groundTruth;
+    this.arenaRound.settlementNote = `Settled on QUANT_DRIFT: ${winners.length} accurate auditors split ${totalPoolHbar.toFixed(2)} HBAR (${shareHbar.toFixed(2)} HBAR each + 1.50 HBAR x402 royalties). Slashed: ${slashedNames}.`;
+
+    return {
+      arenaRound: this.arenaRound,
+      leaderboard: this.leaderboard,
+      hcsMessage,
+    };
+  }
+
+  resetArenaRound(): {
+    arenaRound: ArenaRoundState;
+    leaderboard: AuditorLeaderboardRow[];
+  } {
+    this.arenaRound = createInitialArenaRound();
+    this.leaderboard = createInitialLeaderboard();
+    return {
+      arenaRound: this.arenaRound,
+      leaderboard: this.leaderboard,
+    };
+  }
+
+  async runMysteryShopperProbe(
+    providerEns: string,
+  ): Promise<{
+    envelope: SignedScorecardEnvelope;
+    hcsMessage: HcsLedgerMessage;
+    escrow: ProviderEscrowView;
+    viralCard: ViralReceiptCard;
+  }> {
+    const bundle = this.bundles[providerEns];
+    if (!bundle) {
+      throw new Error(`Unknown provider ENS: ${providerEns}`);
+    }
+
+    // 1. Outbound HTTP 402 probe payment via Hedera x402
+    const node = this.ensFleet[providerEns];
+    const payTo = node?.textRecords["assay.hedera.account"] ?? "0.0.5004101";
+    const challenge = buildHederaX402Challenge({
+      payTo,
+      amountHbar: 0.05,
+      memo: `assay-probe:${providerEns}`,
+    });
+    const receipt = simulateX402Settlement(challenge);
+
+    await this.ledger.recordPnL({
+      id: `probe-${Date.now()}`,
+      kind: "PROBE_EXPENSE",
+      counterparty: providerEns,
+      amountHbar: -receipt.amountHbar,
+      x402TxId: receipt.x402TxId,
+      timestamp: Date.now(),
+    });
+
+    // 2. Score prefill logprob trace against claimed model
+    const scorecard = scoreEvidenceBundle(bundle, {
+      prevScorecardSha256: this.prevScorecardSha,
+    });
+    const { scorecardSha256, signatureHex } = signScorecardEd25519(
+      scorecard,
+      this.edKeys.privateKeyPem,
+    );
+    const attestation = buildEip712Attestation(scorecard, scorecardSha256);
+    const eip712 = await signScorecardEip712(
+      attestation,
+      DEMO_AUDITOR_EVM_KEY,
+    );
+
+    const envelope: SignedScorecardEnvelope = {
+      scorecard,
+      scorecardSha256,
+      ed25519Signature: signatureHex,
+      ed25519PublicKeyPem: this.edKeys.publicKeyPem,
+      eip712Attestation: attestation,
+      eip712Signature: eip712.signature,
+      eip712Signer: eip712.signer,
+    };
+
+    // 3. Publish scorecard to Hedera HCS
+    const hcsMessage = await this.ledger.publishScorecard(envelope);
+    this.prevScorecardSha = scorecardSha256;
+    this.scorecards[providerEns] = envelope;
+
+    // 4. Update ENSv2 ROLE_SET_TEXT pointers
+    if (node) {
+      const { updated } = applyScorecardToEnsNode(node, envelope);
+      this.ensFleet[providerEns] = updated;
+    }
+
+    // 5. Trigger Bloxchain AccountBlox watchdog on cheat or release on consistent
+    const currentEscrow = this.escrows[providerEns];
+    if (currentEscrow) {
+      this.escrows[providerEns] = evaluateWatchdogAction(currentEscrow, envelope);
+    }
+
+    // 6. Generate X viral receipt card
+    const viralCard = buildViralReceiptCard(scorecard, hcsMessage.mirrorNodeUrl);
+    this.viralCards[providerEns] = viralCard;
+
+    return {
+      envelope,
+      hcsMessage,
+      escrow: this.escrows[providerEns],
+      viralCard,
+    };
+  }
+
+  async buyCachedScorecard(
+    providerEns: string,
+    buyerAgent = "treasury-bot.buyers.assay.eth",
+  ): Promise<{
+    envelope: SignedScorecardEnvelope;
+    x402TxId: string;
+    pnlSummary: PnLSummary;
+  }> {
+    let envelope = this.scorecards[providerEns];
+    if (!envelope) {
+      const res = await this.runMysteryShopperProbe(providerEns);
+      envelope = res.envelope;
+    }
+
+    const challenge = buildHederaX402Challenge({
+      payTo: "0.0.5004001",
+      amountHbar: 0.02,
+      memo: `assay-scorecard:${providerEns}`,
+    });
+    const receipt = simulateX402Settlement(challenge);
+
+    await this.ledger.recordPnL({
+      id: `sale-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+      kind: "SCORECARD_SALE",
+      counterparty: `${buyerAgent} -> ${providerEns}`,
+      amountHbar: receipt.amountHbar,
+      x402TxId: receipt.x402TxId,
+      timestamp: Date.now(),
+    });
+
+    return {
+      envelope,
+      x402TxId: receipt.x402TxId,
+      pnlSummary: this.ledger.getPnLSummary(),
+    };
+  }
+
+  getState(): AssayClearinghouseState {
+    return {
+      auditorEns: "shopper-1.auditors.assay.eth",
+      simulateMode: this.simulateMode,
+      providers: Object.keys(this.bundles),
+      bundles: this.bundles,
+      scorecards: this.scorecards,
+      viralCards: this.viralCards,
+      ensFleet: this.ensFleet,
+      escrows: this.escrows,
+      bloxchainPolicy: getAssayBloxchainPolicy(),
+      hcsMessages: this.ledger.messages,
+      pnlSummary: this.ledger.getPnLSummary(),
+      arenaRound: this.arenaRound,
+      leaderboard: this.leaderboard,
+    };
+  }
+}
