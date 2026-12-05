@@ -54,6 +54,10 @@ pnpm run verify:replay
 | `pnpm run secret:scan` | `< 1s` | Zero leaked secrets, private keys, or internal host paths |
 | `pnpm run build` | `~5s` | Full TypeScript workspace packages + Next.js 15 production app (`pnpm run dev` for local UI) |
 
+## Live AntSeed Seller Probe & AIP-3 Comparison
+
+Probe any live AntSeed or OpenAI-compatible endpoint directly from the console (`#live-probe` / `/api/probe-live`) or CLI (`pnpm run probe -- --url <provider-url> --model <model-id>`) — see [AntSeed AIP-3 Integration & Auditor Comparison](docs/ANTSEED_AIP3.md).
+
 ## Partner Code Map (ETHGlobal Agentic Markets)
 
 | Partner & Prize Track | Code Directory | What Was Built |
