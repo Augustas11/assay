@@ -5,9 +5,12 @@ import {
 import { NextResponse } from "next/server";
 import {
   consumeRevealNonce,
+  getClientIp,
   loadClearinghouse,
   loadSealedRound,
+  resolveRuntimeMode,
 } from "../../../../lib/runtime";
+import { checkRateLimit } from "../../../../lib/ssrf";
 
 interface RevealBody {
   roundId?: number;
@@ -17,16 +20,24 @@ interface RevealBody {
   signature?: `0x${string}`;
 }
 
-function getArenaAddress(): `0x${string}` | null {
-  const raw = process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim();
-  if (!raw || !/^0x[0-9a-fA-F]{40}$/.test(raw)) return null;
-  if (raw === "0x0000000000000000000000000000000000000000") return null;
-  return raw as `0x${string}`;
-}
-
 export async function POST(req: Request) {
+  const allowed = await checkRateLimit(`arena-reveal:${getClientIp(req)}`, 20, 60);
+  if (!allowed) {
+    return NextResponse.json(
+      { error: "Rate limit exceeded; please retry shortly" },
+      { status: 429 },
+    );
+  }
+
+  let body: RevealBody;
   try {
-    const body = (await req.json()) as RevealBody;
+    body = (await req.json()) as RevealBody;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  try {
+    const mode = resolveRuntimeMode();
     const roundId = Number(body.roundId);
     const address = body.address?.trim() ?? "";
     const nonce = body.nonce?.trim() ?? "";
@@ -65,8 +76,8 @@ export async function POST(req: Request) {
 
     const ch = await loadClearinghouse();
     const state = ch.getState();
-    const chainId = state.runtimeStatus.evmChainId;
-    const arenaAddress = getArenaAddress();
+    const chainId = mode.chainId;
+    const arenaAddress = mode.arenaAddress;
     const message = `assay-reveal:${chainId}:${arenaAddress ?? "sim"}:${roundId}:${address.toLowerCase()}:${nonce}:${expiry}`;
 
     const validSig = await verifyEip191RevealSignature({
@@ -81,13 +92,13 @@ export async function POST(req: Request) {
       );
     }
 
-    if (arenaAddress && ch.liveArenaMode) {
-      const rpcUrl = process.env.BASE_RPC_URL?.trim() || "https://mainnet.base.org";
+    if (mode.mode === "live" && arenaAddress) {
       const bonded = await isAuditorBondedOnChain({
-        rpcUrl,
+        rpcUrl: mode.rpcUrl,
         arenaAddress,
         roundId: BigInt(roundId),
         auditor: address as `0x${string}`,
+        expectedChainId: mode.chainId,
       });
       if (!bonded) {
         return NextResponse.json(
@@ -126,9 +137,10 @@ export async function POST(req: Request) {
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch (err) {
+    console.error("[/api/arena/reveal]", err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Reveal failed" },
-      { status: 400 },
+      { error: "Reveal request failed" },
+      { status: 500 },
     );
   }
 }

@@ -60,9 +60,39 @@ export interface OnChainArenaRoundSummary {
   bondedCount: number;
 }
 
+const RPC_CHAIN_CACHE_TTL_MS = 5 * 60_000;
+const verifiedRpcChainCache = new Map<string, { chainId: number; expiresAt: number }>();
+
 function makeRpcClient(rpcUrl: string) {
   return createPublicClient({
     transport: http(rpcUrl, { timeout: 10_000 }),
+  });
+}
+
+/** Verify the configured JSON-RPC endpoint serves `expectedChainId`; caches verified tuples for 5 minutes and fails closed on mismatch. */
+export async function assertRpcChainId(
+  rpcUrl: string,
+  expectedChainId: number,
+): Promise<void> {
+  if (!Number.isInteger(expectedChainId) || expectedChainId <= 0) {
+    throw new Error(`Invalid expectedChainId: ${expectedChainId}`);
+  }
+  const cacheKey = `${rpcUrl.trim()}::${expectedChainId}`;
+  const now = Date.now();
+  const cached = verifiedRpcChainCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return;
+  }
+  const client = makeRpcClient(rpcUrl);
+  const actualChainId = await client.getChainId();
+  if (actualChainId !== expectedChainId) {
+    throw new Error(
+      `RPC chain ID mismatch: expected ${expectedChainId}, got ${actualChainId}`,
+    );
+  }
+  verifiedRpcChainCache.set(cacheKey, {
+    chainId: actualChainId,
+    expiresAt: now + RPC_CHAIN_CACHE_TTL_MS,
   });
 }
 
@@ -70,14 +100,20 @@ async function fetchArenaReceiptAndLogs(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
+  expectedChainId?: number;
   minConfirmations?: number;
 }) {
+  if (params.expectedChainId !== undefined) {
+    await assertRpcChainId(params.rpcUrl, params.expectedChainId);
+  }
   const client = makeRpcClient(params.rpcUrl);
   const receipt = await client.getTransactionReceipt({ hash: params.txHash });
   if (receipt.status !== "success") {
     return { ok: false as const, reason: "On-chain transaction reverted", receipt, client };
   }
-  const minConfs = params.minConfirmations ?? 1;
+  const defaultMinConfs =
+    params.expectedChainId === 8453 || params.expectedChainId === 84532 ? 3 : 1;
+  const minConfs = params.minConfirmations ?? defaultMinConfs;
   if (minConfs > 0) {
     const latestBlock = await client.getBlockNumber();
     if (
@@ -117,7 +153,11 @@ async function fetchArenaReceiptAndLogs(params: {
 export async function readArenaGovernance(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
+  expectedChainId?: number;
 }): Promise<`0x${string}`> {
+  if (params.expectedChainId !== undefined) {
+    await assertRpcChainId(params.rpcUrl, params.expectedChainId);
+  }
   const client = makeRpcClient(params.rpcUrl);
   return (await client.readContract({
     address: params.arenaAddress,
@@ -130,7 +170,11 @@ export async function readArenaGovernance(params: {
 export async function readLatestArenaRoundId(
   rpcUrl: string,
   arenaAddress: `0x${string}`,
+  expectedChainId?: number,
 ): Promise<bigint> {
+  if (expectedChainId !== undefined) {
+    await assertRpcChainId(rpcUrl, expectedChainId);
+  }
   const client = makeRpcClient(rpcUrl);
   const nextId = (await client.readContract({
     address: arenaAddress,
@@ -146,7 +190,11 @@ export async function isAuditorBondedOnChain(params: {
   arenaAddress: `0x${string}`;
   roundId: bigint;
   auditor: `0x${string}`;
+  expectedChainId?: number;
 }): Promise<boolean> {
+  if (params.expectedChainId !== undefined) {
+    await assertRpcChainId(params.rpcUrl, params.expectedChainId);
+  }
   const client = makeRpcClient(params.rpcUrl);
   const sub = (await client.readContract({
     address: params.arenaAddress,
@@ -178,6 +226,7 @@ export async function verifyArenaBondReceipt(params: {
   txHash: `0x${string}`;
   roundId: bigint;
   expectedAuditor?: `0x${string}`;
+  expectedChainId?: number;
   minConfirmations?: number;
 }): Promise<{
   verified: boolean;
@@ -216,6 +265,7 @@ export async function verifyArenaRoundOpenedReceipt(params: {
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
   requireGovernanceSender?: boolean;
+  expectedChainId?: number;
   minConfirmations?: number;
 }): Promise<{
   verified: boolean;
@@ -267,6 +317,7 @@ export async function verifyArenaVerdictReceipt(params: {
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
   roundId: bigint;
+  expectedChainId?: number;
   minConfirmations?: number;
 }): Promise<{
   verified: boolean;
@@ -310,6 +361,7 @@ export async function verifyArenaSettledReceipt(params: {
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
   roundId: bigint;
+  expectedChainId?: number;
   minConfirmations?: number;
 }): Promise<{
   verified: boolean;
@@ -354,6 +406,7 @@ export async function verifyArenaClaimReceipt(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
   txHash: `0x${string}`;
+  expectedChainId?: number;
   minConfirmations?: number;
 }): Promise<{
   verified: boolean;
@@ -377,10 +430,12 @@ export async function verifyArenaClaimReceipt(params: {
 export async function readLiveArenaRoundFromChain(params: {
   rpcUrl: string;
   arenaAddress: `0x${string}`;
+  expectedChainId?: number;
 }): Promise<OnChainArenaRoundSummary | null> {
-  const client = createPublicClient({
-    transport: http(params.rpcUrl, { timeout: 10_000 }),
-  });
+  if (params.expectedChainId !== undefined) {
+    await assertRpcChainId(params.rpcUrl, params.expectedChainId);
+  }
+  const client = makeRpcClient(params.rpcUrl);
 
   const nextId = (await client.readContract({
     address: params.arenaAddress,

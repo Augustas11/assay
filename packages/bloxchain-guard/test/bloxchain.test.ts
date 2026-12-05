@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { canonicalizeJson as coreCanonicalizeJson, generateSignedDemoEnvelopes } from "@assay/core";
 import {
   ASSAY_ARENA_ABI,
+  assertRpcChainId,
   BLOXCHAIN_SEPOLIA_ADDRESSES,
   canonicalizeJson,
   computeArenaTargetCommitment,
@@ -433,5 +434,47 @@ describe("@assay/bloxchain-guard", () => {
       a: { y: true, b: [3, -0, "ok"], c: null },
     };
     expect(canonicalizeJson(sample)).toBe(coreCanonicalizeJson(sample));
+  });
+
+  it("rejects mismatched RPC chain ID and enforces 3 confirmations default on Base", async () => {
+    const arenaAddr = "0x1111111111111111111111111111111111111111" as const;
+    const txHash = `0x${"ab".repeat(32)}` as const;
+
+    await withMockRpc(
+      (method) => {
+        if (method === "eth_chainId") return "0x1"; // Ethereum mainnet (1), NOT Base (8453)
+        if (method === "eth_blockNumber") return "0x65";
+        if (method === "eth_getTransactionReceipt") {
+          return { status: "0x1", blockNumber: "0x64", from: arenaAddr, logs: [] };
+        }
+        return null;
+      },
+      async (rpcUrl) => {
+        await expect(assertRpcChainId(rpcUrl, 8453)).rejects.toThrow(
+          /RPC chain ID mismatch: expected 8453, got 1/,
+        );
+      },
+    );
+
+    await withMockRpc(
+      (method) => {
+        if (method === "eth_chainId") return "0x2105"; // 8453 Base Mainnet
+        if (method === "eth_blockNumber") return "0x65"; // 2 confirmations (0x65 - 0x64 + 1 = 2 < 3)
+        if (method === "eth_getTransactionReceipt") {
+          return { status: "0x1", blockNumber: "0x64", from: arenaAddr, logs: [] };
+        }
+        return null;
+      },
+      async (rpcUrl) => {
+        const res = await verifyArenaClaimReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash,
+          expectedChainId: 8453,
+        });
+        expect(res.verified).toBe(false);
+        expect(res.reason).toContain("3 confirmation");
+      },
+    );
   });
 });

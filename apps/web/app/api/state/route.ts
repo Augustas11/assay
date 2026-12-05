@@ -1,21 +1,31 @@
 import { readLiveArenaRoundFromChain } from "@assay/bloxchain-guard";
 import { NextResponse } from "next/server";
-import { loadClearinghouse, serializeJsonSafe } from "../../../lib/runtime";
+import {
+  getClientIp,
+  loadClearinghouse,
+  resolveRuntimeMode,
+  serializeJsonSafe,
+} from "../../../lib/runtime";
+import { checkRateLimit } from "../../../lib/ssrf";
 
-function validArenaAddress(): `0x${string}` | null {
-  const raw = process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim();
-  if (!raw || !/^0x[0-9a-fA-F]{40}$/.test(raw)) return null;
-  if (raw === "0x0000000000000000000000000000000000000000") return null;
-  return raw as `0x${string}`;
-}
+export async function GET(req: Request) {
+  const allowed = await checkRateLimit(`state:${getClientIp(req)}`, 60, 60);
+  if (!allowed) {
+    return NextResponse.json(
+      { error: "Rate limit exceeded; please retry shortly" },
+      { status: 429 },
+    );
+  }
 
-export async function GET() {
+  const mode = resolveRuntimeMode();
   const ch = await loadClearinghouse();
-  const arenaAddress = validArenaAddress();
-  if (arenaAddress && ch.liveArenaMode) {
+  if (mode.mode === "live" && mode.arenaAddress) {
     try {
-      const rpcUrl = process.env.BASE_RPC_URL?.trim() || "https://mainnet.base.org";
-      const summary = await readLiveArenaRoundFromChain({ rpcUrl, arenaAddress });
+      const summary = await readLiveArenaRoundFromChain({
+        rpcUrl: mode.rpcUrl,
+        arenaAddress: mode.arenaAddress,
+        expectedChainId: mode.chainId,
+      });
       if (summary) {
         ch.syncLiveRoundFromChain(summary);
       }
