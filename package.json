@@ -10,6 +10,7 @@
     "build:packages": "pnpm --filter @assay/core build && pnpm --filter @assay/bloxchain-guard build && pnpm --filter @assay/ens-fleet build && pnpm --filter @assay/hedera-agent build",
     "test": "pnpm --filter @assay/core test && pnpm --filter @assay/bloxchain-guard test && pnpm --filter @assay/ens-fleet test && pnpm --filter @assay/hedera-agent test",
     "verify:replay": "pnpm --filter @assay/core build && node packages/core/dist/replay.js --mode replay",
+    "probe": "pnpm --filter @assay/core build && node packages/core/dist/probe-cli.js",
     "contracts:test": "cd packages/contracts && forge test -vv",
     "scorer:test": "cd packages/scorer && uv run pytest",
     "secret:scan": "node scripts/secret-scan.mjs",
