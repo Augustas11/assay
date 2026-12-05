@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { getClearinghouse, serializeJsonSafe } from "../../../lib/runtime";
+import {
+  loadClearinghouse,
+  persistClearinghouse,
+  serializeJsonSafe,
+} from "../../../lib/runtime";
 
 export async function POST(req: Request) {
   try {
@@ -9,19 +13,25 @@ export async function POST(req: Request) {
       verifierTool?: string;
       verdict?: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
       useAssayCli?: boolean;
+      txHash?: string;
     };
 
-    const ch = getClearinghouse();
+    const ch = await loadClearinghouse();
     let result: unknown;
 
     if (body.action === "bond") {
-      result = await ch.postArenaBond(body.auditorEns, body.verifierTool);
+      result = await ch.postArenaBond(
+        body.auditorEns,
+        body.verifierTool,
+        body.txHash,
+      );
     } else if (body.action === "submit") {
       result = await ch.submitArenaVerdict({
         auditorEns: body.auditorEns,
         verifierTool: body.verifierTool,
         verdict: body.verdict,
         useAssayCli: body.useAssayCli,
+        txHash: body.txHash,
       });
     } else if (body.action === "reset") {
       result = ch.resetArenaRound();
@@ -31,6 +41,8 @@ export async function POST(req: Request) {
         { status: 400 },
       );
     }
+
+    await persistClearinghouse(ch);
 
     return NextResponse.json(
       serializeJsonSafe({

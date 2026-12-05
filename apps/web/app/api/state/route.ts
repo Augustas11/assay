@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
-import { getClearinghouse, serializeJsonSafe } from "../../../lib/runtime";
+import { loadClearinghouse, serializeJsonSafe } from "../../../lib/runtime";
 
 export async function GET() {
-  const ch = getClearinghouse();
+  const ch = await loadClearinghouse();
   return NextResponse.json(serializeJsonSafe(ch.getState()));
 }

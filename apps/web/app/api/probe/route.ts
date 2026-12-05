@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { getClearinghouse, serializeJsonSafe } from "../../../lib/runtime";
+import {
+  loadClearinghouse,
+  persistClearinghouse,
+  serializeJsonSafe,
+} from "../../../lib/runtime";
 
 export async function POST(req: Request) {
   try {
@@ -7,8 +11,9 @@ export async function POST(req: Request) {
     if (!body.providerEns) {
       return NextResponse.json({ error: "providerEns required" }, { status: 400 });
     }
-    const ch = getClearinghouse();
+    const ch = await loadClearinghouse();
     const result = await ch.runMysteryShopperProbe(body.providerEns);
+    await persistClearinghouse(ch);
     return NextResponse.json(
       serializeJsonSafe({
         result,
