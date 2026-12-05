@@ -43,16 +43,16 @@ pnpm install
 pnpm run verify:replay
 ```
 
-## Full Local Test Suite
+## Judge Verification Matrix
 
-```bash
-pnpm run build          # Compile all TS packages and Next.js web app
-pnpm test               # Vitest suites (@assay/core, @assay/bloxchain-guard, @assay/ens-fleet, @assay/hedera-agent)
-pnpm run contracts:test # Foundry Solidity tests (AssayArena & AssayEscrowGuard & AssayAgentRegistry)
-pnpm run scorer:test    # Python pytest suite (packages/scorer)
-pnpm run secret:scan    # Secret and internal path guard
-pnpm run dev            # Launch Assay Bonded Arena & Clearinghouse Console
-```
+| Command | Typical Runtime | What It Verifies |
+| :--- | :--- | :--- |
+| `pnpm run verify:replay` | `< 1s` (zero GPU) | RFC 8785 JCS canonicalization, Ed25519 + EIP-712 signatures, logprob verdicts (`CONSISTENT` / `QUANT_DRIFT` / `MODEL_SWAP`), and AIP-3 claims |
+| `pnpm run contracts:test` | `< 1s` | 17 Foundry tests across `AssayArenaTest` (9 tests: commit-reveal, bonds, slashing, payouts) & `AssayEscrowGuardTest` (8 tests: 1s AccountBlox timelock, cheat freezes, stale/signer guards) |
+| `pnpm test` | `~3s` | Vitest suites across `@assay/core`, `@assay/hedera-agent`, `@assay/ens-fleet`, and `@assay/bloxchain-guard` |
+| `pnpm run scorer:test` | `< 1s` | Python `pytest` suite (`packages/scorer`) for prefill logprob scoring & fixtures |
+| `pnpm run secret:scan` | `< 1s` | Zero leaked secrets, private keys, or internal host paths |
+| `pnpm run build` | `~5s` | Full TypeScript workspace packages + Next.js 15 production app (`pnpm run dev` for local UI) |
 
 ## Partner Code Map (ETHGlobal Agentic Markets)
 
