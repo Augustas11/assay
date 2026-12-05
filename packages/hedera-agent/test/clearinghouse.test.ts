@@ -106,4 +106,67 @@ describe("AssayClearinghouse Bonded Arena", () => {
         ?.txHash,
     ).toBe(sampleTx);
   });
+
+  it("initializes with zero synthetic bots in liveArena mode and settles real sealed rounds", async () => {
+    const ch = new AssayClearinghouse({ simulate: true, liveArena: true });
+    const initial = ch.getState();
+
+    expect(initial.leaderboard).toHaveLength(0);
+    expect(initial.arenaRound.entries).toHaveLength(0);
+    expect(initial.arenaRound.liveMode).toBe(true);
+
+    ch.openLiveRound({
+      roundId: 1,
+      targetEns: "real-target.providers.assay.eth",
+      endpointUrl: "https://target.example.com/v1/chat/completions",
+      saltHex: `0x${"55".repeat(32)}`,
+      targetCommitment: `0x${"99".repeat(32)}`,
+      claimedModelId: "Qwen/Qwen2.5-1.5B-Instruct",
+      bondEth: "0.005",
+      bountyEth: "0.02",
+      openTxHash: `0x${"12".repeat(32)}`,
+    });
+
+    const afterOpen = ch.getState();
+    expect(afterOpen.arenaRound.roundId).toBe(1);
+    expect(afterOpen.arenaRound.status).toBe("SEALED");
+    expect(afterOpen.arenaRound.revealedEndpoint).toBeNull();
+
+    // Two real auditors post bonds and submit opposing verdicts
+    await ch.postArenaBond("hunter-a.eth", "assay-prefill-cli", `0x${"aa".repeat(32)}`);
+    expect(ch.getState().arenaRound.revealedEndpoint).toBe(
+      "https://target.example.com/v1/chat/completions",
+    );
+
+    await ch.submitArenaVerdict({
+      auditorEns: "hunter-a.eth",
+      verifierTool: "assay-prefill-cli",
+      verdict: "MODEL_SWAP",
+      deferSettlement: true,
+    });
+    await ch.submitArenaVerdict({
+      auditorEns: "bot-b.eth",
+      verifierTool: "byo-trivia-only",
+      verdict: "CONSISTENT",
+      deferSettlement: true,
+    });
+
+    expect(ch.getState().arenaRound.status).toBe("REVEALED");
+
+    const settled = await ch.settleLiveArenaRound({
+      roundId: 1,
+      groundTruthVerdict: "MODEL_SWAP",
+      txHash: `0x${"fe".repeat(32)}`,
+    });
+
+    expect(settled.arenaRound.status).toBe("SETTLED");
+    expect(settled.leaderboard).toHaveLength(2);
+    expect(settled.leaderboard[0].auditorEns).toBe("hunter-a.eth");
+    expect(settled.leaderboard[0].lastRoundStatus).toBe("REWARDED");
+    expect(settled.leaderboard[0].earnedHbar).toBeCloseTo(0.025, 4);
+    expect(settled.leaderboard[1].lastRoundStatus).toBe("SLASHED");
+
+    const snap = ch.exportSnapshot();
+    expect(snap.sealedRounds?.[1]?.targetEns).toBe("real-target.providers.assay.eth");
+  });
 });

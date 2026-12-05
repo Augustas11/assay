@@ -56,6 +56,18 @@ export interface AssayRuntimeStatus {
   escrowGuardAddress: string | null;
 }
 
+export interface SealedRoundPreimage {
+  roundId: number;
+  targetEns: string;
+  endpointUrl: string;
+  saltHex: `0x${string}`;
+  targetCommitment: `0x${string}`;
+  claimedModelId: string;
+  bondEth: string;
+  bountyEth: string;
+  openTxHash?: string;
+}
+
 export interface AssayClearinghouseSnapshot {
   prevScorecardSha: `0x${string}`;
   scorecards: Record<string, SignedScorecardEnvelope>;
@@ -65,6 +77,7 @@ export interface AssayClearinghouseSnapshot {
   arenaRound: ArenaRoundState;
   leaderboard: AuditorLeaderboardRow[];
   ledger: HederaLedgerSnapshot;
+  sealedRounds?: Record<number, SealedRoundPreimage>;
 }
 
 export interface ArenaRoundState {
@@ -74,6 +87,12 @@ export interface ArenaRoundState {
   claimedModelId: string;
   bondEth: string;
   bountyPoolHbar: number;
+  bountyEth?: string;
+  commitDeadlineSec?: number;
+  liveMode?: boolean;
+  openTxHash?: string;
+  settleTxHash?: string;
+  claimTxHash?: string;
   revealedTargetEns: string | null;
   revealedEndpoint: string | null;
   groundTruthVerdict: ArenaVerdict | null;
@@ -115,6 +134,25 @@ const TARGET_ENDPOINT_URL = "https://target-04.assay.example/v1/chat/completions
 const TARGET_COMMITMENT = sha256Hex(
   `${TARGET_PROVIDER_ENS}|https://target-04.assay.example/v1|round-4-salt`,
 );
+
+function createEmptyLiveArenaRound(): ArenaRoundState {
+  return {
+    roundId: 1,
+    status: "SEALED",
+    targetCommitment:
+      "0x0000000000000000000000000000000000000000000000000000000000000000",
+    claimedModelId: "No active round opened on-chain yet",
+    bondEth: "0.005",
+    bountyPoolHbar: 0,
+    bountyEth: "0.00",
+    liveMode: true,
+    revealedTargetEns: null,
+    revealedEndpoint: null,
+    groundTruthVerdict: null,
+    settlementNote: null,
+    entries: [],
+  };
+}
 
 function createInitialArenaRound(): ArenaRoundState {
   return {
@@ -230,26 +268,121 @@ export class AssayClearinghouse {
   private escrows: Record<string, ProviderEscrowView>;
   private arenaRound: ArenaRoundState;
   private leaderboard: AuditorLeaderboardRow[];
+  private sealedRounds: Record<number, SealedRoundPreimage> = {};
   private prevScorecardSha: `0x${string}` =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
   public readonly ledger: HederaAuditLedger;
   public readonly simulateMode: boolean;
+  public readonly liveArenaMode: boolean;
 
-  constructor(options: { simulate?: boolean; network?: HederaNetworkId } = {}) {
+  constructor(
+    options: {
+      simulate?: boolean;
+      network?: HederaNetworkId;
+      liveArena?: boolean;
+    } = {},
+  ) {
     this.simulateMode =
       options.simulate ?? process.env.ASSAY_SIMULATE_X402 !== "0";
+    this.liveArenaMode =
+      options.liveArena ??
+      (!this.simulateMode &&
+        Boolean(process.env.NEXT_PUBLIC_ASSAY_ARENA_ADDRESS?.trim()));
     this.ledger = new HederaAuditLedger({
       simulate: this.simulateMode,
       network: options.network,
     });
     this.ensFleet = createInitialEnsFleet();
     this.escrows = createInitialEscrowStates();
-    this.arenaRound = createInitialArenaRound();
-    this.leaderboard = createInitialLeaderboard();
+    this.arenaRound = this.liveArenaMode
+      ? createEmptyLiveArenaRound()
+      : createInitialArenaRound();
+    this.leaderboard = this.liveArenaMode ? [] : createInitialLeaderboard();
 
     for (const bundle of createDemoEvidenceBundles()) {
       this.bundles[bundle.providerEns] = bundle;
     }
+  }
+
+  openLiveRound(preimage: SealedRoundPreimage): ArenaRoundState {
+    this.sealedRounds[preimage.roundId] = preimage;
+    this.arenaRound = {
+      roundId: preimage.roundId,
+      status: "SEALED",
+      targetCommitment: preimage.targetCommitment,
+      claimedModelId: preimage.claimedModelId,
+      bondEth: preimage.bondEth,
+      bountyPoolHbar: Number(preimage.bountyEth) || 0,
+      bountyEth: preimage.bountyEth,
+      liveMode: true,
+      openTxHash: preimage.openTxHash,
+      revealedTargetEns: null,
+      revealedEndpoint: null,
+      groundTruthVerdict: null,
+      settlementNote: null,
+      entries: [],
+    };
+    return this.arenaRound;
+  }
+
+  getSealedRoundPreimage(roundId: number): SealedRoundPreimage | undefined {
+    return this.sealedRounds[roundId];
+  }
+
+  syncLiveRoundFromChain(summary: {
+    roundId: number;
+    targetCommitment: `0x${string}`;
+    claimedModelId: string;
+    bondEth: string;
+    bountyEth: string;
+    commitDeadlineSec: number;
+    settled: boolean;
+    consensusVerdict: number;
+    revealedTargetEns: string;
+    bondedCount: number;
+  }): void {
+    const preimage = this.sealedRounds[summary.roundId];
+    const isSameRound = this.arenaRound.roundId === summary.roundId;
+    const verdictMap: Record<number, ArenaVerdict> = {
+      1: "CONSISTENT",
+      2: "QUANT_DRIFT",
+      3: "MODEL_SWAP",
+    };
+
+    const existingEntries = isSameRound ? this.arenaRound.entries : [];
+    const nextStatus: ArenaRoundState["status"] = summary.settled
+      ? "SETTLED"
+      : existingEntries.length > 0 || this.arenaRound.status === "REVEALED"
+        ? "REVEALED"
+        : "SEALED";
+
+    this.arenaRound = {
+      ...(isSameRound ? this.arenaRound : createEmptyLiveArenaRound()),
+      roundId: summary.roundId,
+      status: nextStatus,
+      targetCommitment: summary.targetCommitment,
+      claimedModelId: summary.claimedModelId,
+      bondEth: summary.bondEth,
+      bountyPoolHbar: Number(summary.bountyEth) || 0,
+      bountyEth: summary.bountyEth,
+      commitDeadlineSec: summary.commitDeadlineSec,
+      liveMode: true,
+      revealedTargetEns: summary.settled
+        ? summary.revealedTargetEns || preimage?.targetEns || null
+        : nextStatus === "REVEALED"
+          ? preimage?.targetEns ?? this.arenaRound.revealedTargetEns
+          : null,
+      revealedEndpoint:
+        summary.settled || nextStatus === "REVEALED"
+          ? preimage?.endpointUrl ?? (isSameRound ? this.arenaRound.revealedEndpoint : null)
+          : null,
+      groundTruthVerdict: summary.settled
+        ? verdictMap[summary.consensusVerdict] ?? null
+        : isSameRound
+          ? this.arenaRound.groundTruthVerdict
+          : null,
+      entries: existingEntries,
+    };
   }
 
   async postArenaBond(
@@ -266,25 +399,33 @@ export class AssayClearinghouse {
     const cleanTxHash = txHash?.trim() || undefined;
 
     if (this.arenaRound.status === "SETTLED") {
-      throw new Error("Round already settled; reset round first");
+      throw new Error("Round already settled");
     }
+
+    const preimage = this.sealedRounds[this.arenaRound.roundId];
+    if (this.liveArenaMode && !preimage) {
+      throw new Error("No sealed round preimage registered for active round");
+    }
+
+    const revealedTargetEns = preimage?.targetEns ?? TARGET_PROVIDER_ENS;
+    const revealedEndpoint = preimage?.endpointUrl ?? TARGET_ENDPOINT_URL;
 
     const hcsMessage = await this.ledger.recordArenaEvent(
       "ARENA_BOND",
-      `${cleanAuditor} staked ${this.arenaRound.bondEth} ETH (${cleanTool}) -> revealed ${TARGET_PROVIDER_ENS}`,
+      `${cleanAuditor} staked ${this.arenaRound.bondEth} ETH (${cleanTool}) -> revealed ${revealedTargetEns}`,
       {
         roundId: this.arenaRound.roundId,
         auditorEns: cleanAuditor,
         toolTag: cleanTool,
         bondEth: this.arenaRound.bondEth,
-        revealedTargetEns: TARGET_PROVIDER_ENS,
+        revealedTargetEns,
         ...(cleanTxHash ? { txHash: cleanTxHash } : {}),
       },
     );
 
     this.arenaRound.status = "REVEALED";
-    this.arenaRound.revealedTargetEns = TARGET_PROVIDER_ENS;
-    this.arenaRound.revealedEndpoint = TARGET_ENDPOINT_URL;
+    this.arenaRound.revealedTargetEns = revealedTargetEns;
+    this.arenaRound.revealedEndpoint = revealedEndpoint;
 
     const existingEntry = this.arenaRound.entries.find(
       (e) => e.auditorEns === cleanAuditor,
@@ -311,6 +452,9 @@ export class AssayClearinghouse {
     if (existingLeader) {
       existingLeader.toolTag = cleanTool;
       existingLeader.lastRoundStatus = "BONDED";
+      if (this.liveArenaMode && !existingEntry) {
+        existingLeader.roundsEntered += 1;
+      }
     } else {
       this.leaderboard.push({
         auditorEns: cleanAuditor,
@@ -338,6 +482,7 @@ export class AssayClearinghouse {
     verdict?: ArenaVerdict;
     useAssayCli?: boolean;
     txHash?: string;
+    deferSettlement?: boolean;
   }): Promise<{
     arenaRound: ArenaRoundState;
     leaderboard: AuditorLeaderboardRow[];
@@ -350,14 +495,43 @@ export class AssayClearinghouse {
       (params.useAssayCli !== false ? "assay-prefill-cli" : "byo-custom-agent");
 
     if (this.arenaRound.status === "SETTLED") {
-      throw new Error("Round already settled; reset round first");
+      throw new Error("Round already settled");
     }
 
     if (
       this.arenaRound.status === "SEALED" ||
       !this.arenaRound.entries.some((e) => e.auditorEns === cleanAuditor)
     ) {
-      await this.postArenaBond(cleanAuditor, cleanTool);
+      await this.postArenaBond(cleanAuditor, cleanTool, params.txHash);
+    }
+
+    const shouldDefer = params.deferSettlement ?? this.liveArenaMode;
+    if (shouldDefer) {
+      const verdict = params.verdict ?? "QUANT_DRIFT";
+      const entry = this.arenaRound.entries.find(
+        (e) => e.auditorEns === cleanAuditor,
+      );
+      if (entry) {
+        entry.toolTag = cleanTool;
+        entry.verdict = verdict;
+        if (params.txHash?.trim()) entry.txHash = params.txHash.trim();
+      }
+      const hcsMessage = await this.ledger.recordArenaEvent(
+        "ARENA_BOND",
+        `${cleanAuditor} submitted on-chain verdict ${verdict} (${cleanTool}) for Round #${this.arenaRound.roundId}`,
+        {
+          roundId: this.arenaRound.roundId,
+          auditorEns: cleanAuditor,
+          verdict,
+          toolTag: cleanTool,
+          ...(params.txHash?.trim() ? { txHash: params.txHash.trim() } : {}),
+        },
+      );
+      return {
+        arenaRound: this.arenaRound,
+        leaderboard: this.leaderboard,
+        hcsMessage,
+      };
     }
 
     const useAssayCli = params.useAssayCli ?? true;
@@ -385,8 +559,6 @@ export class AssayClearinghouse {
       }
     }
 
-    const groundTruth: ArenaVerdict = "QUANT_DRIFT";
-
     const actorEntry = this.arenaRound.entries.find(
       (e) => e.auditorEns === cleanAuditor,
     );
@@ -397,6 +569,45 @@ export class AssayClearinghouse {
       if (params.txHash?.trim()) actorEntry.txHash = params.txHash.trim();
     }
 
+    return this.finalizeRoundSettlement("QUANT_DRIFT");
+  }
+
+  async settleLiveArenaRound(params: {
+    roundId?: number;
+    groundTruthVerdict: ArenaVerdict;
+    txHash?: string;
+  }): Promise<{
+    arenaRound: ArenaRoundState;
+    leaderboard: AuditorLeaderboardRow[];
+    hcsMessage: HcsLedgerMessage;
+  }> {
+    if (
+      typeof params.roundId === "number" &&
+      params.roundId !== this.arenaRound.roundId
+    ) {
+      throw new Error(
+        `Active round is #${this.arenaRound.roundId}, cannot settle #${params.roundId}`,
+      );
+    }
+    if (this.arenaRound.status === "SETTLED") {
+      throw new Error("Round already settled");
+    }
+    const preimage = this.sealedRounds[this.arenaRound.roundId];
+    if (preimage) {
+      this.arenaRound.revealedTargetEns = preimage.targetEns;
+      this.arenaRound.revealedEndpoint = preimage.endpointUrl;
+    }
+    if (params.txHash?.trim()) {
+      this.arenaRound.settleTxHash = params.txHash.trim();
+    }
+    return this.finalizeRoundSettlement(params.groundTruthVerdict);
+  }
+
+  private async finalizeRoundSettlement(groundTruth: ArenaVerdict): Promise<{
+    arenaRound: ArenaRoundState;
+    leaderboard: AuditorLeaderboardRow[];
+    hcsMessage: HcsLedgerMessage;
+  }> {
     const winners = this.arenaRound.entries.filter(
       (e) => e.verdict === groundTruth,
     );
@@ -404,18 +615,26 @@ export class AssayClearinghouse {
       (e) => e.verdict !== groundTruth,
     );
 
-    const slashedPoolHbar = slashed.length * 8.0;
-    const totalPoolHbar = this.arenaRound.bountyPoolHbar + slashedPoolHbar;
-    const shareHbar =
+    const bondNum = Number(this.arenaRound.bondEth) || 0.005;
+    const basePool = this.liveArenaMode
+      ? Number(this.arenaRound.bountyEth ?? this.arenaRound.bountyPoolHbar) || 0
+      : this.arenaRound.bountyPoolHbar;
+    const slashedPool = this.liveArenaMode
+      ? slashed.length * bondNum
+      : slashed.length * 8.0;
+    const totalPool = basePool + slashedPool;
+    const unitLabel = this.liveArenaMode ? "ETH" : "HBAR";
+    const precision = this.liveArenaMode ? 4 : 2;
+    const share =
       winners.length > 0
-        ? Number((totalPoolHbar / winners.length).toFixed(2))
+        ? Number((totalPool / winners.length).toFixed(precision))
         : 0;
-    const royaltyHbar = winners.length > 0 ? 1.5 : 0;
+    const royaltyHbar = !this.liveArenaMode && winners.length > 0 ? 1.5 : 0;
 
     for (const entry of this.arenaRound.entries) {
       const isWinner = entry.verdict === groundTruth;
       entry.status = isWinner ? "REWARDED" : "SLASHED";
-      entry.payoutHbar = isWinner ? shareHbar : 0;
+      entry.payoutHbar = isWinner ? share : 0;
 
       const row = this.leaderboard.find((r) => r.auditorEns === entry.auditorEns);
       if (row) {
@@ -423,7 +642,7 @@ export class AssayClearinghouse {
           entry.auditorEns === "sentinel.auditors.assay.eth" ||
           entry.auditorEns === "logit-hawk.eth" ||
           entry.auditorEns === "rubberstamp-bot.eth";
-        if (isPreseeded) {
+        if (!this.liveArenaMode && isPreseeded) {
           row.roundsEntered += 1;
         }
         if (isWinner) {
@@ -432,7 +651,7 @@ export class AssayClearinghouse {
             (row.x402RoyaltiesHbar + royaltyHbar).toFixed(2),
           );
           row.earnedHbar = Number(
-            (row.earnedHbar + shareHbar + royaltyHbar).toFixed(2),
+            (row.earnedHbar + share + royaltyHbar).toFixed(precision),
           );
           row.lastRoundStatus = "REWARDED";
         } else {
@@ -450,19 +669,22 @@ export class AssayClearinghouse {
     const slashedNames = slashed.map((s) => s.auditorEns).join(", ") || "none";
     const hcsMessage = await this.ledger.recordArenaEvent(
       "ARENA_SETTLE",
-      `Round #${this.arenaRound.roundId} settled (${groundTruth}): ${winners.length} rewarded (+${shareHbar.toFixed(2)} HBAR), slashed: ${slashedNames}`,
+      `Round #${this.arenaRound.roundId} settled (${groundTruth}): ${winners.length} rewarded (+${share.toFixed(precision)} ${unitLabel}), slashed: ${slashedNames}`,
       {
         roundId: this.arenaRound.roundId,
         groundTruthVerdict: groundTruth,
         winnerCount: winners.length,
         slashedCount: slashed.length,
-        shareHbar,
+        share,
+        ...(this.arenaRound.settleTxHash
+          ? { txHash: this.arenaRound.settleTxHash }
+          : {}),
       },
     );
 
     this.arenaRound.status = "SETTLED";
     this.arenaRound.groundTruthVerdict = groundTruth;
-    this.arenaRound.settlementNote = `Settled on QUANT_DRIFT: ${winners.length} accurate auditors split ${totalPoolHbar.toFixed(2)} HBAR (${shareHbar.toFixed(2)} HBAR each + 1.50 HBAR x402 royalties). Slashed: ${slashedNames}.`;
+    this.arenaRound.settlementNote = `Settled on ${groundTruth}: ${winners.length} accurate auditors split ${totalPool.toFixed(precision)} ${unitLabel} (${share.toFixed(precision)} ${unitLabel} each${royaltyHbar > 0 ? " + 1.50 HBAR x402 royalties" : ""}). Slashed: ${slashedNames}.`;
 
     return {
       arenaRound: this.arenaRound,
@@ -471,10 +693,18 @@ export class AssayClearinghouse {
     };
   }
 
+  recordClaimTx(txHash: string): ArenaRoundState {
+    this.arenaRound.claimTxHash = txHash.trim();
+    return this.arenaRound;
+  }
+
   resetArenaRound(): {
     arenaRound: ArenaRoundState;
     leaderboard: AuditorLeaderboardRow[];
   } {
+    if (this.liveArenaMode) {
+      throw new Error("Cannot reset live mainnet rounds; open a new round on-chain");
+    }
     this.arenaRound = createInitialArenaRound();
     this.leaderboard = createInitialLeaderboard();
     return {
@@ -615,6 +845,7 @@ export class AssayClearinghouse {
       arenaRound: this.arenaRound,
       leaderboard: [...this.leaderboard],
       ledger: this.ledger.exportLedger(),
+      sealedRounds: { ...this.sealedRounds },
     };
   }
 
@@ -629,6 +860,9 @@ export class AssayClearinghouse {
     if (snapshot.arenaRound) this.arenaRound = snapshot.arenaRound;
     if (Array.isArray(snapshot.leaderboard)) {
       this.leaderboard = [...snapshot.leaderboard];
+    }
+    if (snapshot.sealedRounds) {
+      this.sealedRounds = { ...snapshot.sealedRounds };
     }
     if (snapshot.ledger) {
       this.ledger.hydrateLedger(snapshot.ledger);
