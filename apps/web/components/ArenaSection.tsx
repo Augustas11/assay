@@ -202,7 +202,7 @@ export function ArenaSection({
                   <span className="text-[15px] font-semibold text-[var(--text-primary)]">
                     Round #{String(round?.roundId ?? 4).padStart(2, "0")}
                   </span>
-                  <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono-tech text-[11px] text-[var(--text-muted)]">
+                  <span className="whitespace-nowrap rounded border border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 font-mono-tech text-[11px] text-[var(--text-muted)]">
                     {liveArenaAddress
                       ? `${chainCfgName} · ${liveArenaAddress.slice(0, 6)}...${liveArenaAddress.slice(-4)}`
                       : "Simulation mode"}

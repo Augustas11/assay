@@ -102,6 +102,11 @@ img {
   user-select: none;
 }
 
+section[id],
+div[id] {
+  scroll-margin-top: 84px;
+}
+
 :focus-visible {
   outline: 1.5px solid var(--accent-ink);
   outline-offset: 2px;
