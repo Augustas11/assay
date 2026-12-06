@@ -9,6 +9,10 @@ import {
   type ReferenceDifferentialCache,
 } from "./antseed-aip3.js";
 import {
+  CONTRAST_LIVE_PROBES,
+  type ProbeProfile,
+} from "./contrast-probes.js";
+import {
   buildEip712Attestation,
   canonicalizeJson,
   generateEd25519Keypair,
@@ -51,6 +55,7 @@ interface ProbeCliArgs {
   calibrateReference: boolean;
   saveReferencePath?: string;
   referenceCachePath?: string;
+  probeProfile: ProbeProfile;
   probesFile?: string;
   allowPublicProbes: boolean;
   sampleProbes?: number;
@@ -64,6 +69,7 @@ interface ProbeCliArgs {
   hcsTopicId?: string;
   hcsSequence?: number;
   concurrency: number;
+  concurrencyExplicit: boolean;
   timeoutMs: number;
   zdrPreflight: boolean;
   claimedProvider?: string;
@@ -267,6 +273,7 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
       envRefMode === "differential" || envRefMode === "prefill"
         ? envRefMode
         : "auto",
+    probeProfile: "fast",
     calibrateReference: true,
     allowPublicProbes: false,
     signingKey: process.env.ASSAY_SIGNING_KEY_PEM,
@@ -276,6 +283,7 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
       : undefined,
     eip712Contract: process.env.ASSAY_EIP712_CONTRACT as `0x${string}` | undefined,
     concurrency: 1,
+    concurrencyExplicit: false,
     timeoutMs: 30_000,
     zdrPreflight: false,
     unsafeDebugLogs: false,
@@ -309,6 +317,27 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
       case "--no-calibrate":
         args.calibrateReference = false;
         break;
+      case "--contrast":
+        args.probeProfile = "contrast";
+        break;
+      case "--deep":
+        args.probeProfile = "deep";
+        break;
+      case "--probe-profile": {
+        const res = consumeValue(tokens, i, "--probe-profile");
+        if (
+          res.value !== "fast" &&
+          res.value !== "contrast" &&
+          res.value !== "deep"
+        ) {
+          throw new CliArgError(
+            `Invalid --probe-profile '${res.value}'; expected fast | contrast | deep`,
+          );
+        }
+        args.probeProfile = res.value;
+        i = res.nextIndex;
+        break;
+      }
       case "--allow-public-probes":
         args.allowPublicProbes = true;
         break;
@@ -515,6 +544,7 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
           throw new CliArgError(`Invalid --concurrency '${res.value}'; expected integer >= 1`);
         }
         args.concurrency = parsed;
+        args.concurrencyExplicit = true;
         i = res.nextIndex;
         break;
       }
@@ -659,6 +689,9 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --reference-model <id>        Model ID on reference endpoint if different (or ASSAY_REFERENCE_MODEL)",
       "  --reference-api-key <key>     Optional Bearer API key for reference endpoint (or ASSAY_REFERENCE_API_KEY)",
       "  --reference-mode <mode>       auto | differential | prefill (default: auto)",
+      "  --probe-profile <name>        fast (9 probes) | contrast (64 contrast + binomial p-value) | deep (73)",
+      "  --contrast                    Shortcut for --probe-profile contrast (best for same-family swap checks)",
+      "  --deep                        Shortcut for --probe-profile deep (9 classic + 64 contrast probes)",
       "  --no-calibrate                Skip second reference pass in differential mode (use static 90%/60% cutoffs)",
       "  --save-reference <path>       Save differential reference responses & calibration to JSON cache file",
       "  --reference-cache <path>      Reuse cached reference baseline from JSON (zero duplicate reference calls)",
@@ -833,6 +866,7 @@ function mulberry32(seed: number): () => number {
 }
 
 function loadAndSelectProbes(
+  probeProfile: ProbeProfile,
   probesFile?: string,
   sampleProbes?: number,
   probeSeed?: number,
@@ -892,7 +926,12 @@ function loadAndSelectProbes(
     if (sampleProbes === undefined && probeSeed === undefined) {
       return undefined;
     }
-    pool = [...DEFAULT_LIVE_PROBES];
+    pool =
+      probeProfile === "contrast"
+        ? [...CONTRAST_LIVE_PROBES]
+        : probeProfile === "deep"
+          ? [...DEFAULT_LIVE_PROBES, ...CONTRAST_LIVE_PROBES]
+          : [...DEFAULT_LIVE_PROBES];
   }
 
   if (sampleProbes !== undefined || probeSeed !== undefined) {
@@ -949,6 +988,24 @@ function printHumanAudit(url: string, model: string, result: Aip3AuditResult, re
   if (typeof d.referenceSelfAgreement === "number") {
     console.log(
       `Ref Self-Check:     ${(d.referenceSelfAgreement * 100).toFixed(1)}% (consistent>=${((d.calibratedConsistentThreshold ?? 0.8) * 100).toFixed(1)}%, swap<${((d.calibratedSwapThreshold ?? 0.45) * 100).toFixed(1)}%)`,
+    );
+  }
+  if (d.contrastStats && d.contrastStats.comparedProbes > 0) {
+    const cs = d.contrastStats;
+    const pText = cs.binomialPValue < 0.0001
+      ? cs.binomialPValue.toExponential(2)
+      : cs.binomialPValue.toFixed(4);
+    const selfText =
+      typeof cs.selfDisagreementUpper99 === "number"
+        ? `self99<=${(cs.selfDisagreementUpper99 * 100).toFixed(1)}%`
+        : `p0=${(cs.nullDisagreementP0 * 100).toFixed(1)}%`;
+    console.log(
+      `Contrast Binomial:  ${cs.targetHammingCount}/${cs.comparedProbes} (${(cs.targetHammingRate * 100).toFixed(1)}%), ${selfText}, p=${pText} -> ${cs.verdict}`,
+    );
+  }
+  if (d.promptBloat?.detected) {
+    console.log(
+      `Prompt Bloat:       DETECTED (${d.promptBloat.reason ?? `median ${d.promptBloat.medianTargetPromptTokens ?? "?"} prompt_tokens`})`,
     );
   }
   console.log(`Capability Check:   ${result.scorecard.capabilityProbePassed ? "PASS" : "FAIL"} (${result.comparison.kbfVerdict})`);
@@ -1369,6 +1426,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
   let signingPrivateKeyPem: string | undefined;
   let resolvedEip712Key: `0x${string}` | undefined;
   let loadedCache: ReferenceDifferentialCache | undefined;
+  let effectiveProfile: ProbeProfile = args.probeProfile;
   let customProbes: LiveProbePrompt[] | undefined;
   let targets: BatchTargetEntry[] | null = null;
   try {
@@ -1377,7 +1435,19 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
     if (args.referenceCachePath) {
       loadedCache = loadReferenceCache(args.referenceCachePath);
     }
-    customProbes = loadAndSelectProbes(args.probesFile, args.sampleProbes, args.probeSeed);
+    effectiveProfile =
+      args.probeProfile !== "fast"
+        ? args.probeProfile
+        : loadedCache?.probeProfile ?? "fast";
+    if (!args.concurrencyExplicit && effectiveProfile !== "fast") {
+      args.concurrency = 8;
+    }
+    customProbes = loadAndSelectProbes(
+      effectiveProfile,
+      args.probesFile,
+      args.sampleProbes,
+      args.probeSeed,
+    );
     if (args.targetsFile) {
       targets = loadBatchTargets(args.targetsFile);
       if (!args.model && targets.some((t) => !t.model)) {
@@ -1444,6 +1514,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             referenceMode: args.referenceMode,
             referenceCache: activeCache,
             calibrateReference: args.calibrateReference,
+            probeProfile: effectiveProfile,
             probes: customProbes,
             concurrency: args.concurrency,
             timeoutMs: args.timeoutMs,
@@ -1506,12 +1577,17 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
             typeof r.diagnostics.referenceAgreementRate === "number"
               ? `${(r.diagnostics.referenceAgreementRate * 100).toFixed(1)}%`
               : "n/a";
+          const cs = r.diagnostics.contrastStats;
+          const pSuffix = cs
+            ? ` | p=${cs.binomialPValue < 0.0001 ? cs.binomialPValue.toExponential(2) : cs.binomialPValue.toFixed(4)}`
+            : "";
+          const bloatSuffix = r.diagnostics.promptBloat?.detected ? " | PROMPT_BLOAT" : "";
           const peerSuffix =
             r.diagnostics.observedPeerIds && r.diagnostics.observedPeerIds.length > 0
               ? ` | peers=${r.diagnostics.observedPeerIds.join(",")}`
               : "";
           console.log(
-            `- ${r.name ?? r.url}: ${r.verdict} / ${r.scorecard.verdict} | modelId=${r.diagnostics.modelIdStatus} | agree=${agr} | reason=${r.diagnostics.reasoningParity ?? "n/a"}${peerSuffix}`,
+            `- ${r.name ?? r.url}: ${r.verdict} / ${r.scorecard.verdict} | modelId=${r.diagnostics.modelIdStatus} | agree=${agr}${pSuffix}${bloatSuffix} | reason=${r.diagnostics.reasoningParity ?? "n/a"}${peerSuffix}`,
           );
         }
       }
@@ -1537,6 +1613,7 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       referenceMode: args.referenceMode,
       referenceCache: loadedCache,
       calibrateReference: args.calibrateReference,
+      probeProfile: effectiveProfile,
       probes: customProbes,
       concurrency: args.concurrency,
       timeoutMs: args.timeoutMs,

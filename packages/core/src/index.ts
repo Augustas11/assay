@@ -7,3 +7,4 @@ export * from "./antseed-aip3.js";
 export * from "./ssrf.js";
 export * from "./zdr-reseller.js";
 export * from "./surplus-detectors.js";
+export * from "./contrast-probes.js";

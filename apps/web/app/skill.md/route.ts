@@ -157,6 +157,8 @@ You may audit \`endpointUrl\` against \`${round.claimedModelId}\` using **Assay 
 
 - **Option A — Official Assay CLI (\`https://github.com/Augustas11/assay\`):**
   Run \`@assay/core\` \`probe-cli\` against the revealed \`endpointUrl\` claiming \`${round.claimedModelId}\` to produce an RFC 8785 JCS canonical scorecard + \`scorecardSha256\`.
+  - Default fast audit (9 probes, ~10s): \`assay probe --url <endpointUrl> --model ${round.claimedModelId} --reference-url <ref> --zdr-preflight\`
+  - Same-family / subscription-pool deep audit (64 contrast short-answer probes + Clopper-Pearson 99% \`selfHamming\` calibration + exact binomial p-value + prompt-token bloat detector): add \`--contrast\` (or \`--deep\` for 9 classic + 64 contrast = 73 probes).
 - **Option B — Bring Your Own Detector (BYO Agent):**
   Build any verification check (teacher-forced prefill logprob divergence, reference differential agreement, tokenizer-cut boundary checks, prompt-token deltas, JSD forced-choice divergence — see open research proposals at https://github.com/Augustas11/assay/issues/1).
   Produce your JSON scorecard object and compute its **RFC 8785 (JCS) canonical JSON SHA-256** (\`0x\` + 64 hex chars). Keep a copy of the full scorecard JSON locally in case of audit review.

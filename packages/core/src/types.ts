@@ -74,6 +74,11 @@ export interface AssayScorecard {
   referenceHashSha256?: string;
   referenceAgreementRate?: number;
   referenceSelfAgreement?: number;
+  probeProfile?: "fast" | "contrast" | "deep";
+  binomialPValue?: number;
+  selfDisagreementUpper99?: number;
+  targetDisagreementRate?: number;
+  promptBloatDetected?: boolean;
   auditSeed?: number;
   probeIds?: string[];
 }

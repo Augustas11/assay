@@ -33,6 +33,11 @@ export function scoreEvidenceBundle(
     referenceHashSha256?: string;
     referenceAgreementRate?: number;
     referenceSelfAgreement?: number;
+    probeProfile?: AssayScorecard["probeProfile"];
+    binomialPValue?: number;
+    selfDisagreementUpper99?: number;
+    targetDisagreementRate?: number;
+    promptBloatDetected?: boolean;
     auditSeed?: number;
     probeIds?: string[];
   } = {},
@@ -150,6 +155,19 @@ export function scoreEvidenceBundle(
       : {}),
     ...(typeof options.referenceSelfAgreement === "number"
       ? { referenceSelfAgreement: options.referenceSelfAgreement }
+      : {}),
+    ...(options.probeProfile ? { probeProfile: options.probeProfile } : {}),
+    ...(typeof options.binomialPValue === "number"
+      ? { binomialPValue: options.binomialPValue }
+      : {}),
+    ...(typeof options.selfDisagreementUpper99 === "number"
+      ? { selfDisagreementUpper99: options.selfDisagreementUpper99 }
+      : {}),
+    ...(typeof options.targetDisagreementRate === "number"
+      ? { targetDisagreementRate: options.targetDisagreementRate }
+      : {}),
+    ...(typeof options.promptBloatDetected === "boolean"
+      ? { promptBloatDetected: options.promptBloatDetected }
       : {}),
     ...(typeof options.auditSeed === "number" ? { auditSeed: options.auditSeed } : {}),
     ...(Array.isArray(options.probeIds) ? { probeIds: options.probeIds } : {}),
