@@ -124,6 +124,7 @@ export interface StateSnapshot {
     bountyPoolHbar: number;
     bountyEth?: string;
     commitDeadlineSec?: number;
+    bondedCount?: number;
     liveMode?: boolean;
     openTxHash?: string;
     settleTxHash?: string;
@@ -140,8 +141,14 @@ export interface StateSnapshot {
       latencyMs: number;
       payoutHbar: number;
       txHash?: string;
+      scorecardSha256?: string;
+      submittedAtSec?: number;
+      hcsSequence?: number;
+      hcsMirrorUrl?: string;
+      bondEth?: string;
     }>;
   };
+  arenaRounds?: Array<StateSnapshot["arenaRound"]>;
   leaderboard: Array<{
     auditorEns: string;
     toolTag: string;

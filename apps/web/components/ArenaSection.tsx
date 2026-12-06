@@ -118,6 +118,7 @@ export function ArenaSection({
   const [settleTxInput, setSettleTxInput] = useState("");
   const [syncBondTxInput, setSyncBondTxInput] = useState("");
   const [scorecardInput, setScorecardInput] = useState("");
+  const [selectedRoundId, setSelectedRoundId] = useState<number | null>(null);
 
   useEffect(() => {
     if (typeof window !== "undefined" && window.location?.origin) {
@@ -125,11 +126,27 @@ export function ArenaSection({
     }
   }, []);
 
-  const round = state?.arenaRound;
+  const activeRound = state?.arenaRound;
+  const allRounds =
+    state?.arenaRounds && state.arenaRounds.length > 0
+      ? state.arenaRounds
+      : activeRound
+        ? [activeRound]
+        : [];
+  const round =
+    (selectedRoundId !== null
+      ? allRounds.find((r) => r.roundId === selectedRoundId)
+      : undefined) ?? activeRound;
+  const isViewingActiveRound =
+    !round || !activeRound || round.roundId === activeRound.roundId;
   const leaderboard = state?.leaderboard ?? [];
-  const isLiveMode = Boolean(round?.liveMode && state?.runtimeStatus?.mode === "live");
+  const isLiveMode = Boolean(
+    (activeRound?.liveMode ?? round?.liveMode) && state?.runtimeStatus?.mode === "live",
+  );
   const hasPersonalReveal =
-    personalReveal !== null && personalReveal.roundId === (round?.roundId ?? 1);
+    isViewingActiveRound &&
+    personalReveal !== null &&
+    personalReveal.roundId === (activeRound?.roundId ?? 1);
   const effectiveEns = hasPersonalReveal
     ? personalReveal.targetEns
     : round?.revealedTargetEns ?? null;
@@ -139,6 +156,11 @@ export function ArenaSection({
   const isRevealedOrSettled =
     round?.status === "REVEALED" || round?.status === "SETTLED" || hasPersonalReveal;
   const roundStatus = round?.status ?? "SEALED";
+  const displayBondedCount = Math.max(
+    round?.bondedCount ?? 0,
+    round?.entries.length ?? 0,
+  );
+  const activeRoundPad = String(activeRound?.roundId ?? round?.roundId ?? 4).padStart(2, "0");
   let chainCfgName = `Chain ${state?.runtimeStatus?.evmChainId ?? 8453}`;
   try {
     chainCfgName = getChainConfig(state?.runtimeStatus?.evmChainId).name;
@@ -209,7 +231,9 @@ export function ArenaSection({
                   </span>
                 </div>
                 <div className="mt-0.5 text-[13px] text-[var(--text-muted)]">
-                  One hidden AI endpoint claiming FP16 weights
+                  {round?.roundCategory === "ZDR_RESELLER"
+                    ? "One hidden AI endpoint claiming strict ZDR (no hidden subprocessor)"
+                    : "One hidden AI endpoint claiming FP16 weights"}
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
@@ -327,6 +351,38 @@ export function ArenaSection({
               </form>
             )}
 
+            {allRounds.length > 1 && (
+              <div
+                aria-label="Select arena round"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {allRounds.map((r) => {
+                  const selected = r.roundId === round?.roundId;
+                  const count = Math.max(r.bondedCount ?? 0, r.entries.length);
+                  const pillDetail =
+                    r.status === "SETTLED"
+                      ? "Settled"
+                      : count > 0
+                        ? `${count} bonded`
+                        : "Sealed";
+                  return (
+                    <button
+                      key={r.roundId}
+                      type="button"
+                      onClick={() => setSelectedRoundId(r.roundId)}
+                      className={`rounded-[6px] border px-2.5 py-1 text-[11.5px] font-medium tabular-nums transition-colors cursor-pointer ${
+                        selected
+                          ? "border-[var(--accent-border)] bg-[var(--accent-tint)] text-[var(--accent-ink)]"
+                          : "border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      #{String(r.roundId).padStart(2, "0")} · {pillDetail}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)] text-[13px] tabular-nums">
               <div className="flex justify-between gap-4 py-2.5">
                 <span className="text-[var(--text-muted)]">Target hash</span>
@@ -381,10 +437,103 @@ export function ArenaSection({
               <div className="flex justify-between gap-4 py-2.5">
                 <span className="text-[var(--text-muted)]">Auditors entered</span>
                 <span className="text-[var(--text-primary)]">
-                  {round?.entries.length ?? 0} bonded
+                  {displayBondedCount} bonded
                 </span>
               </div>
+
+              {round?.commitDeadlineSec ? (
+                <div className="flex justify-between gap-4 py-2.5">
+                  <span className="text-[var(--text-muted)]">Commit window</span>
+                  <span className="font-mono-tech text-[12px] text-[var(--text-secondary)] truncate">
+                    {new Date(round.commitDeadlineSec * 1000)
+                      .toISOString()
+                      .replace("T", " ")
+                      .slice(0, 16)}{" "}
+                    UTC
+                  </span>
+                </div>
+              ) : null}
             </div>
+
+            {round && round.entries.length > 0 && (
+              <div className="rounded-[7px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-3 space-y-2">
+                <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--text-muted)]">
+                  <span>
+                    Round #{String(round.roundId).padStart(2, "0")} on-chain verdicts (
+                    {round.entries.length})
+                  </span>
+                  {round.groundTruthVerdict && (
+                    <span className="text-[var(--accent-ink)] font-semibold">
+                      Truth: {round.groundTruthVerdict}
+                    </span>
+                  )}
+                </div>
+                <div className="divide-y divide-[var(--border-row)] text-[11.5px] font-mono-tech">
+                  {round.entries.map((entry) => {
+                    const shortAddr = entry.auditorEns.startsWith("0x")
+                      ? `${entry.auditorEns.slice(0, 6)}...${entry.auditorEns.slice(-4)}`
+                      : entry.auditorEns;
+                    return (
+                      <div
+                        key={`${round.roundId}-${entry.auditorEns}`}
+                        className="py-2 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[var(--text-primary)] truncate">
+                            {shortAddr}{" "}
+                            <span className="text-[var(--text-muted)]">
+                              · {TOOL_LABELS[entry.toolTag] ?? entry.toolTag}
+                            </span>
+                          </div>
+                          {entry.scorecardSha256 && (
+                            <div className="text-[10.5px] text-[var(--text-muted)] truncate">
+                              sha {entry.scorecardSha256.slice(0, 10)}...
+                              {entry.scorecardSha256.slice(-6)}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {entry.verdict && (
+                            <span
+                              className={`font-semibold ${
+                                entry.verdict === "CONSISTENT"
+                                  ? "text-[var(--accent-ink)]"
+                                  : "text-[var(--status-danger)]"
+                              }`}
+                            >
+                              {entry.verdict}
+                            </span>
+                          )}
+                          {entry.txHash && isLiveMode && (
+                            <a
+                              href={getExplorerTxUrl(
+                                entry.txHash,
+                                state?.runtimeStatus?.evmChainId,
+                              )}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[var(--accent-ink)] hover:underline"
+                            >
+                              Tx
+                            </a>
+                          )}
+                          {entry.hcsMirrorUrl && isLiveMode && (
+                            <a
+                              href={entry.hcsMirrorUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[var(--text-secondary)] hover:text-[var(--accent-ink)] hover:underline"
+                            >
+                              HCS
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {effectiveUrl && (
               <div className="rounded-[7px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2.5 space-y-1">
@@ -415,7 +564,24 @@ export function ArenaSection({
               </div>
             )}
 
-            {/* Join Mode Switcher: Agent-First Onboarding vs Manual Wallet */}
+            {!isViewingActiveRound ? (
+              <div className="rounded-[7px] border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-4 space-y-3 text-[12.5px]">
+                <p className="text-[var(--text-secondary)] leading-relaxed">
+                  {round?.status === "SETTLED"
+                    ? `Round #${String(round.roundId).padStart(2, "0")} is settled on-chain${round.groundTruthVerdict ? ` (${round.groundTruthVerdict})` : ""}.`
+                    : `Viewing Round #${String(round?.roundId ?? 0).padStart(2, "0")} (${displayBondedCount} bonded · commit deadline open on-chain).`}{" "}
+                  New auditor entries target the latest opened round (#{activeRoundPad}).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSelectedRoundId(activeRound?.roundId ?? null)}
+                  className="w-full inline-flex h-10 items-center justify-between gap-2 rounded-[7px] border border-[#141414]/15 bg-[#afff9f] px-4 text-[13px] font-semibold text-[#1a1a1a] hover:bg-[#90f77c] transition-colors cursor-pointer"
+                >
+                  <span>Switch to active Round #{activeRoundPad}</span>
+                  <ArrowUpRightIcon className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
             <div className="space-y-4">
               <div
                 role="tablist"
@@ -565,10 +731,11 @@ export function ArenaSection({
                 </div>
               )}
             </div>
+            )}
           </div>
 
           {/* Interactive Round Action Footer (Manual Wallet Flow) */}
-          {joinMode === "wallet" && (
+          {isViewingActiveRound && joinMode === "wallet" && (
           <div className="space-y-3 pt-2">
             {round?.status === "SEALED" && (
               <>
@@ -863,6 +1030,69 @@ export function ArenaSection({
                 </tbody>
               </table>
             </div>
+
+            {allRounds.length > 0 && (
+              <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-4 space-y-2.5">
+                <div className="flex items-center justify-between text-[12.5px]">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    Previous &amp; active rounds ({allRounds.length})
+                  </span>
+                  <span className="text-[11.5px] text-[var(--text-muted)]">
+                    Click a round to inspect verdicts &amp; target commitment
+                  </span>
+                </div>
+                <div className="divide-y divide-[var(--border-row)] border border-[var(--border-subtle)] rounded-[7px] overflow-hidden text-[12px] tabular-nums">
+                  {allRounds.map((r) => {
+                    const selected = r.roundId === round?.roundId;
+                    const count = Math.max(r.bondedCount ?? 0, r.entries.length);
+                    const statusText =
+                      r.status === "SETTLED"
+                        ? `Settled · ${r.groundTruthVerdict ?? "CONSENSUS"}`
+                        : count > 0
+                          ? `Open · ${count} verdicts`
+                          : "Sealed · Open";
+                    return (
+                      <button
+                        key={r.roundId}
+                        type="button"
+                        onClick={() => setSelectedRoundId(r.roundId)}
+                        className={`w-full text-left px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          selected
+                            ? "bg-[var(--bg-row-active)]"
+                            : "bg-[var(--bg-surface-subtle)] hover:bg-[var(--bg-row-hover)]"
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="font-mono-tech font-semibold text-[var(--text-primary)]">
+                            #{String(r.roundId).padStart(2, "0")}
+                          </span>
+                          <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-tech text-[10.5px] text-[var(--text-muted)]">
+                            {r.roundCategory === "ZDR_RESELLER" ? "ZDR #4" : "Purity"}
+                          </span>
+                          <span className="text-[var(--text-secondary)] truncate max-w-[240px]">
+                            {r.claimedModelId}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="text-[var(--text-muted)] font-mono-tech text-[11px]">
+                            {r.bondEth} ETH
+                          </span>
+                          <span
+                            className={`font-semibold ${
+                              r.status === "SETTLED"
+                                ? "text-[var(--accent-ink)]"
+                                : "text-[var(--text-secondary)]"
+                            }`}
+                          >
+                            {statusText}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="border-t border-[var(--border-subtle)] px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]">

@@ -62,6 +62,25 @@ export interface OnChainArenaRoundSummary {
   bondedCount: number;
 }
 
+export interface OnChainAuditorSubmission {
+  roundId: number;
+  auditor: `0x${string}`;
+  bonded: boolean;
+  bondDepositedEth: string;
+  submitted: boolean;
+  verdictCode: number;
+  verdict: "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP" | null;
+  scorecardSha256: `0x${string}`;
+  toolTag: string;
+  submittedAtSec: number;
+  rewarded: boolean;
+  slashed: boolean;
+}
+
+export interface OnChainArenaRoundWithSubmissions extends OnChainArenaRoundSummary {
+  submissions: OnChainAuditorSubmission[];
+}
+
 const RPC_CHAIN_CACHE_TTL_MS = 5 * 60_000;
 const verifiedRpcChainCache = new Map<string, { chainId: number; expiresAt: number }>();
 
@@ -506,6 +525,135 @@ export async function readLiveArenaRoundFromChain(params: {
     revealedTargetEns: summary[7],
     bondedCount: Number(summary[8]),
   };
+}
+
+const VERDICT_CODE_TO_NAME: Record<number, "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP"> = {
+  1: "CONSISTENT",
+  2: "QUANT_DRIFT",
+  3: "MODEL_SWAP",
+};
+
+/** Read all recent rounds (descending) plus bonded auditor submissions via O(1) contract view calls (no eth_getLogs). */
+export async function readAllLiveArenaRoundsFromChain(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  expectedChainId?: number;
+  knownAuditors?: string[];
+  maxRounds?: number;
+}): Promise<OnChainArenaRoundWithSubmissions[]> {
+  if (params.expectedChainId !== undefined) {
+    await assertRpcChainId(params.rpcUrl, params.expectedChainId);
+  }
+  const client = makeRpcClient(params.rpcUrl);
+  const nextId = (await client.readContract({
+    address: params.arenaAddress,
+    abi: ASSAY_ARENA_ABI,
+    functionName: "nextRoundId",
+  })) as bigint;
+
+  if (nextId <= 1n) {
+    return [];
+  }
+
+  const maxRounds = BigInt(Math.max(1, params.maxRounds ?? 20));
+  const lowestId = nextId > maxRounds ? nextId - maxRounds : 1n;
+  const roundIds: bigint[] = [];
+  for (let id = nextId - 1n; id >= lowestId; id -= 1n) {
+    roundIds.push(id);
+    if (id === 1n) break;
+  }
+
+  const summaries = await Promise.all(
+    roundIds.map(async (id) => {
+      const s = (await client.readContract({
+        address: params.arenaAddress,
+        abi: ASSAY_ARENA_ABI,
+        functionName: "getRoundSummary",
+        args: [id],
+      })) as readonly [
+        `0x${string}`,
+        string,
+        bigint,
+        bigint,
+        bigint,
+        boolean,
+        number,
+        string,
+        bigint,
+      ];
+      return {
+        roundId: Number(id),
+        targetCommitment: s[0],
+        claimedModelId: s[1],
+        bondEth: formatEther(s[2]),
+        bountyEth: formatEther(s[3]),
+        commitDeadlineSec: Number(s[4]),
+        settled: s[5],
+        consensusVerdict: Number(s[6]),
+        revealedTargetEns: s[7],
+        bondedCount: Number(s[8]),
+      } satisfies OnChainArenaRoundSummary;
+    }),
+  );
+
+  const uniqueAuditors = Array.from(
+    new Map(
+      (params.knownAuditors ?? [])
+        .map((a) => a.trim())
+        .filter((a) => isAddress(a))
+        .map((a) => [a.toLowerCase(), a as `0x${string}`]),
+    ).values(),
+  );
+
+  const enriched = await Promise.all(
+    summaries.map(async (round) => {
+      if (round.bondedCount <= 0 || uniqueAuditors.length === 0) {
+        return { ...round, submissions: [] };
+      }
+      const subsRaw = await Promise.all(
+        uniqueAuditors.map(async (auditor) => {
+          const sub = (await client.readContract({
+            address: params.arenaAddress,
+            abi: ASSAY_ARENA_ABI,
+            functionName: "submissions",
+            args: [BigInt(round.roundId), auditor],
+          })) as readonly [
+            boolean,
+            bigint,
+            boolean,
+            number,
+            `0x${string}`,
+            string,
+            bigint,
+            boolean,
+            boolean,
+          ];
+          if (!sub[0]) return null;
+          const verdictCode = Number(sub[3]);
+          return {
+            roundId: round.roundId,
+            auditor,
+            bonded: Boolean(sub[0]),
+            bondDepositedEth: formatEther(sub[1]),
+            submitted: sub[2],
+            verdictCode,
+            verdict: sub[2] ? VERDICT_CODE_TO_NAME[verdictCode] ?? null : null,
+            scorecardSha256: sub[4],
+            toolTag: sub[5],
+            submittedAtSec: Number(sub[6]),
+            rewarded: sub[7],
+            slashed: sub[8],
+          } satisfies OnChainAuditorSubmission;
+        }),
+      );
+      const submissions = subsRaw
+        .filter((s): s is OnChainAuditorSubmission => s !== null)
+        .sort((a, b) => (b.submittedAtSec || 0) - (a.submittedAtSec || 0));
+      return { ...round, submissions };
+    }),
+  );
+
+  return enriched.sort((a, b) => b.roundId - a.roundId);
 }
 
 export type EscrowAccountStatus =

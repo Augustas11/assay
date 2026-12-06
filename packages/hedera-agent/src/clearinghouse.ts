@@ -45,6 +45,11 @@ export interface ArenaEntry {
   latencyMs: number;
   payoutHbar: number;
   txHash?: string;
+  scorecardSha256?: string;
+  submittedAtSec?: number;
+  hcsSequence?: number;
+  hcsMirrorUrl?: string;
+  bondEth?: string;
 }
 
 export interface AssayRuntimeStatus {
@@ -96,6 +101,7 @@ export interface ArenaRoundState {
   bountyPoolHbar: number;
   bountyEth?: string;
   commitDeadlineSec?: number;
+  bondedCount?: number;
   liveMode?: boolean;
   openTxHash?: string;
   settleTxHash?: string;
@@ -133,6 +139,7 @@ export interface AssayClearinghouseState {
   hcsMessages: HcsLedgerMessage[];
   pnlSummary: PnLSummary;
   arenaRound: ArenaRoundState;
+  arenaRounds: ArenaRoundState[];
   leaderboard: AuditorLeaderboardRow[];
 }
 
@@ -303,6 +310,7 @@ export class AssayClearinghouse {
   private ensFleet: Record<string, EnsFleetNode>;
   private escrows: Record<string, ProviderEscrowView>;
   private arenaRound: ArenaRoundState;
+  private arenaRounds: ArenaRoundState[] = [];
   private leaderboard: AuditorLeaderboardRow[];
   private sealedRounds: Record<number, SealedRoundPreimage> = {};
   private prevScorecardSha: `0x${string}` =
@@ -446,8 +454,161 @@ export class AssayClearinghouse {
         : isSameRound
           ? this.arenaRound.groundTruthVerdict
           : null,
+      bondedCount: Math.max(summary.bondedCount, existingEntries.length),
       entries: existingEntries,
     };
+  }
+
+  syncAllLiveRoundsFromChain(
+    rounds: Array<{
+      roundId: number;
+      targetCommitment: `0x${string}`;
+      claimedModelId: string;
+      bondEth: string;
+      bountyEth: string;
+      commitDeadlineSec: number;
+      settled: boolean;
+      consensusVerdict: number;
+      revealedTargetEns: string;
+      bondedCount: number;
+      submissions: Array<{
+        auditor: `0x${string}`;
+        bonded: boolean;
+        bondDepositedEth: string;
+        submitted: boolean;
+        verdictCode: number;
+        verdict: ArenaVerdict | null;
+        scorecardSha256: `0x${string}`;
+        toolTag: string;
+        submittedAtSec: number;
+        rewarded: boolean;
+        slashed: boolean;
+      }>;
+    }>,
+    hcsTxLookup: Record<
+      string,
+      { txHash?: string; hcsSequence: number; hcsMirrorUrl: string }
+    > = {},
+  ): void {
+    if (rounds.length === 0) return;
+    const sorted = [...rounds].sort((a, b) => b.roundId - a.roundId);
+    this.syncLiveRoundFromChain(sorted[0]);
+
+    const verdictMap: Record<number, ArenaVerdict> = {
+      1: "CONSISTENT",
+      2: "QUANT_DRIFT",
+      3: "MODEL_SWAP",
+    };
+
+    const mappedRounds: ArenaRoundState[] = sorted.map((r) => {
+      const isSameAsActive = this.arenaRound.roundId === r.roundId;
+      const preimage = this.sealedRounds[r.roundId];
+      const existingRound = isSameAsActive ? this.arenaRound : undefined;
+      const consensus = r.settled ? verdictMap[r.consensusVerdict] ?? null : null;
+
+      let entries: ArenaEntry[];
+      if (r.submissions.length > 0) {
+        entries = r.submissions.map((sub) => {
+          const addrLower = sub.auditor.toLowerCase();
+          const lookup = hcsTxLookup[`${r.roundId}:${addrLower}`];
+          const existingEntry = existingRound?.entries.find(
+            (e) => e.auditorEns.toLowerCase() === addrLower,
+          );
+          const matchingHcs =
+            this.ledger.messages.find(
+              (m) =>
+                m.summary.toLowerCase().includes(addrLower) &&
+                m.summary.includes(`Round #${r.roundId}`) &&
+                m.summary.includes("submitted on-chain verdict"),
+            ) ??
+            this.ledger.messages.find(
+              (m) =>
+                m.summary.toLowerCase().includes(addrLower) &&
+                m.summary.includes(`Round #${r.roundId}`),
+            );
+          const resolvedTx = lookup?.txHash ?? existingEntry?.txHash;
+          const resolvedSeq = lookup?.hcsSequence ?? existingEntry?.hcsSequence ?? matchingHcs?.sequence;
+          const resolvedUrl =
+            lookup?.hcsMirrorUrl ?? existingEntry?.hcsMirrorUrl ?? matchingHcs?.mirrorNodeUrl;
+
+          return {
+            auditorEns: sub.auditor,
+            toolTag: sub.toolTag || existingEntry?.toolTag || "unknown",
+            status: sub.rewarded ? "REWARDED" : sub.slashed ? "SLASHED" : "BONDED",
+            verdict: sub.verdict ?? existingEntry?.verdict ?? null,
+            latencyMs: existingEntry?.latencyMs ?? 0,
+            payoutHbar: existingEntry?.payoutHbar ?? 0,
+            bondEth: sub.bondDepositedEth,
+            ...(sub.submitted ? { scorecardSha256: sub.scorecardSha256 } : {}),
+            ...(sub.submittedAtSec ? { submittedAtSec: sub.submittedAtSec } : {}),
+            ...(resolvedTx ? { txHash: resolvedTx } : {}),
+            ...(resolvedSeq !== undefined ? { hcsSequence: resolvedSeq } : {}),
+            ...(resolvedUrl ? { hcsMirrorUrl: resolvedUrl } : {}),
+          };
+        });
+      } else {
+        entries = existingRound?.entries ?? [];
+      }
+
+      const resolvedCategory =
+        preimage?.roundCategory ??
+        existingRound?.roundCategory ??
+        "WEIGHT_PURITY";
+      const resolvedZdrPolicy =
+        preimage?.claimedZdrPolicy ?? existingRound?.claimedZdrPolicy;
+      const revealedTargetEns = r.settled
+        ? r.revealedTargetEns || preimage?.targetEns || null
+        : null;
+      const bondedCount = Math.max(r.bondedCount, entries.length);
+      const winnerCount = entries.filter((e) => e.status === "REWARDED").length;
+      const slashedCount = entries.filter((e) => e.status === "SLASHED").length;
+
+      const mapped: ArenaRoundState = {
+        roundId: r.roundId,
+        status: r.settled ? "SETTLED" : existingRound?.status === "REVEALED" && !this.liveArenaMode ? "REVEALED" : "SEALED",
+        targetCommitment: r.targetCommitment,
+        claimedModelId: r.claimedModelId,
+        roundCategory: resolvedCategory,
+        ...(resolvedZdrPolicy ? { claimedZdrPolicy: resolvedZdrPolicy } : {}),
+        bondEth: r.bondEth,
+        bountyPoolHbar: Number(r.bountyEth) || 0,
+        bountyEth: r.bountyEth,
+        commitDeadlineSec: r.commitDeadlineSec,
+        bondedCount,
+        liveMode: true,
+        ...(isSameAsActive && existingRound?.openTxHash
+          ? { openTxHash: existingRound.openTxHash }
+          : preimage?.openTxHash
+            ? { openTxHash: preimage.openTxHash }
+            : {}),
+        ...(isSameAsActive && existingRound?.settleTxHash
+          ? { settleTxHash: existingRound.settleTxHash }
+          : {}),
+        ...(isSameAsActive && existingRound?.claimTxHash
+          ? { claimTxHash: existingRound.claimTxHash }
+          : {}),
+        revealedTargetEns,
+        revealedEndpoint: null,
+        groundTruthVerdict: consensus,
+        settlementNote: r.settled
+          ? existingRound?.settlementNote ??
+            `Settled on ${consensus ?? "CONSENSUS"} for ${revealedTargetEns ?? "revealed target"} (${winnerCount} rewarded, ${slashedCount} slashed).`
+          : existingRound?.settlementNote ?? null,
+        entries,
+      };
+
+      if (isSameAsActive) {
+        this.arenaRound = {
+          ...this.arenaRound,
+          ...mapped,
+          entries: entries.length >= this.arenaRound.entries.length ? entries : this.arenaRound.entries,
+        };
+      }
+
+      return mapped;
+    });
+
+    this.arenaRounds = mappedRounds;
   }
 
   async postArenaBond(
@@ -987,6 +1148,8 @@ export class AssayClearinghouse {
       hcsMessages: this.ledger.messages,
       pnlSummary: this.ledger.getPnLSummary(),
       arenaRound: this.arenaRound,
+      arenaRounds:
+        this.arenaRounds.length > 0 ? this.arenaRounds : [this.arenaRound],
       leaderboard: this.leaderboard,
     };
   }
