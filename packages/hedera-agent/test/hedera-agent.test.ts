@@ -1,5 +1,6 @@
+import { PrivateKey } from "@hashgraph/sdk";
 import { describe, expect, it } from "vitest";
-import { AssayClearinghouse } from "../src/index.js";
+import { AssayClearinghouse, parseHederaPrivateKey } from "../src/index.js";
 
 describe("@assay/hedera-agent", () => {
   it("runs two-sided x402 mystery shopping with positive amortized PnL and Bloxchain freezes", async () => {
@@ -30,5 +31,15 @@ describe("@assay/hedera-agent", () => {
     await ch.buyCachedScorecard("honest-fp16.providers.assay.eth", "buyer-4.assay.eth");
     await ch.buyCachedScorecard("honest-fp16.providers.assay.eth", "buyer-5.assay.eth");
     expect(ch.ledger.getPnLSummary().netProfitHbar).toBeGreaterThan(0);
+  });
+
+  it("parses raw 32-byte 0x hex keys as ECDSA and DER-prefixed keys via fromStringDer", () => {
+    const sampleHex = `0x${"11".repeat(32)}`;
+    const ecdsaKey = parseHederaPrivateKey(sampleHex);
+    expect(ecdsaKey.publicKey.toEvmAddress()).toMatch(/^[0-9a-f]{40}$/i);
+
+    const edKey = PrivateKey.generateED25519();
+    const parsedDer = parseHederaPrivateKey(edKey.toStringDer());
+    expect(parsedDer.publicKey.toStringRaw()).toBe(edKey.publicKey.toStringRaw());
   });
 });

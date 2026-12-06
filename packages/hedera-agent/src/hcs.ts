@@ -57,10 +57,18 @@ function cleanEnvValue(value?: string): string | undefined {
 }
 
 export function parseHederaPrivateKey(raw: string): PrivateKey {
+  const trimmed = raw.trim();
+  const noPrefix = trimmed.replace(/^0x/i, "");
+  if (/^[0-9a-fA-F]{64}$/.test(noPrefix)) {
+    if (process.env.HEDERA_KEY_TYPE?.trim().toLowerCase() === "ed25519") {
+      return PrivateKey.fromStringED25519(noPrefix);
+    }
+    return PrivateKey.fromStringECDSA(noPrefix);
+  }
   try {
-    return PrivateKey.fromString(raw);
+    return PrivateKey.fromStringDer(trimmed);
   } catch {
-    return PrivateKey.fromStringECDSA(raw);
+    return PrivateKey.fromStringECDSA(trimmed);
   }
 }
 
