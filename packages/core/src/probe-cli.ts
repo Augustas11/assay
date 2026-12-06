@@ -17,6 +17,7 @@ import {
 } from "./crypto.js";
 import { verifyStapledScorecard } from "./stats.js";
 import type { AssayEip712Attestation, AssayScorecard } from "./types.js";
+import { redactErrorForZdr, runZdrResellerPreflight } from "./zdr-reseller.js";
 
 const ASSAY_CLI_VERSION = "0.1.0";
 
@@ -64,6 +65,10 @@ interface ProbeCliArgs {
   hcsSequence?: number;
   concurrency: number;
   timeoutMs: number;
+  zdrPreflight: boolean;
+  claimedProvider?: string;
+  claimedEngine?: string;
+  unsafeDebugLogs: boolean;
   failOnDiff: boolean;
   json: boolean;
   help: boolean;
@@ -272,6 +277,8 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
     eip712Contract: process.env.ASSAY_EIP712_CONTRACT as `0x${string}` | undefined,
     concurrency: 1,
     timeoutMs: 30_000,
+    zdrPreflight: false,
+    unsafeDebugLogs: false,
     failOnDiff: false,
     json: false,
     help: false,
@@ -309,6 +316,24 @@ function parseProbeArgs(argv: string[]): ProbeCliArgs {
       case "--strict-exit":
         args.failOnDiff = true;
         break;
+      case "--zdr-preflight":
+        args.zdrPreflight = true;
+        break;
+      case "--unsafe-debug-logs":
+        args.unsafeDebugLogs = true;
+        break;
+      case "--claimed-provider": {
+        const res = consumeValue(tokens, i, "--claimed-provider");
+        args.claimedProvider = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
+      case "--claimed-engine": {
+        const res = consumeValue(tokens, i, "--claimed-engine");
+        args.claimedEngine = res.value.trim();
+        i = res.nextIndex;
+        break;
+      }
       case "--url": {
         const res = consumeValue(tokens, i, "--url");
         args.url = validateHttpUrl(res.value, "--url");
@@ -653,6 +678,10 @@ function printProbeUsage(stream: "stdout" | "stderr" = "stdout"): void {
       "  --ens <name>                  Provider ENS identifier (default: live-seller.providers.assay.eth)",
       "  --api-key <key>               Optional Bearer API key for target seller (or ASSAY_TARGET_API_KEY)",
       "  --timeout-ms <ms>             Per-probe timeout in milliseconds (default: 30000)",
+      "  --zdr-preflight               Run ZDR #4 hidden-subprocessor & error-redaction canary preflight",
+      "  --claimed-provider <name>     Expected origin vendor name when running --zdr-preflight",
+      "  --claimed-engine <name>       Expected engine signature (e.g. sglang-hardened, vllm)",
+      "  --unsafe-debug-logs           Print unredacted error bodies locally (disabled by default)",
       "  --fail-on-diff                Semantic exit codes: 0=SAME, 2=DIFF, 3=UNDETERMINED, 1=error",
       "  --out, -o <path>              Write clean JSON output to file",
       "  --json                        Emit strict JSON (both success and error payloads go to stdout)",
@@ -1519,10 +1548,27 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       hcsSequence: args.hcsSequence,
     });
 
+    const zdrPreflight = args.zdrPreflight
+      ? await runZdrResellerPreflight({
+          endpointUrl: args.url!,
+          modelId: args.model!,
+          claimedProvider: args.claimedProvider,
+          claimedEngine: args.claimedEngine,
+          apiKey: args.apiKey,
+          headers: args.headers,
+          allowPrivateNetwork: true,
+          timeoutMs: args.timeoutMs,
+        })
+      : undefined;
+
     if (args.saveReferencePath && result.referenceCache) {
       writeJsonFile(args.saveReferencePath, result.referenceCache);
     }
-    const jsonOutput = { ok: true, ...result };
+    const jsonOutput = {
+      ok: true,
+      ...result,
+      ...(zdrPreflight ? { zdrPreflight } : {}),
+    };
     if (args.outPath) {
       writeJsonFile(args.outPath, jsonOutput);
     }
@@ -1530,10 +1576,31 @@ async function runProbeCommand(rawArgv: string[]): Promise<void> {
       console.log(serializeJson(jsonOutput));
     } else {
       printHumanAudit(args.url!, args.model!, result, args.referenceUrl);
+      if (zdrPreflight) {
+        const a = zdrPreflight.assessment;
+        console.log(
+          `ZDR Preflight:      ${a.verdict} (risk=${a.zdrSubprocessorRisk}, leak=${a.errorLeakStatus}, engine=${a.inferredEngine})`,
+        );
+      }
     }
-    process.exit(exitCodeForVerdict(result.verdict, args.failOnDiff));
+    const baseExit = exitCodeForVerdict(result.verdict, args.failOnDiff);
+    if (
+      args.failOnDiff &&
+      baseExit === 0 &&
+      zdrPreflight?.assessment.zdrSubprocessorRisk === "HIGH"
+    ) {
+      process.exit(2);
+    }
+    process.exit(baseExit);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg =
+      args.zdrPreflight && !args.unsafeDebugLogs
+        ? (() => {
+            const red = redactErrorForZdr({ httpStatus: 0, rawBody: rawMsg });
+            return `RedactedError(type=${red.errorType}, len=${red.length}, sha256=${red.sha256})`;
+          })()
+        : rawMsg;
     if (args.json) {
       console.log(serializeJson({ ok: false, code: "PROBE_ERROR", error: msg }));
     } else {

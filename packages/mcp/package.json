@@ -1,0 +1,30 @@
+{
+  "name": "@assay/mcp",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "MCP stdio server exposing Assay Arena round discovery, free 0 ETH practice dry-run tools, and ZDR #4 hidden-subprocessor preflight checks for Claude Code, Codex, and Cursor.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "assay-mcp": "./dist/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@assay/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

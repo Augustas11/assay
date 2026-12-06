@@ -36,6 +36,24 @@ describe("@assay/ens-fleet", () => {
 
     expect(updated.textRecords["assay.latest.verdict"]).toBe("MODEL_SWAP");
     expect(updated.textRecords["assay.latest.scorecard_sha256"]).toBe(envelopes[2].scorecardSha256);
+    expect(updated.textRecords["assay.purity.tier"]).toBe("MODEL_SWAP");
     expect(setTextCalldatas).toHaveLength(3);
+  });
+
+  it("writes optional ZDR gateway text records and setText calldatas", async () => {
+    const fleet = createInitialEnsFleet();
+    const { envelopes } = await generateSignedDemoEnvelopes();
+    const fp16Node = fleet["honest-fp16.providers.assay.eth"];
+    const { updated, setTextCalldatas } = applyScorecardToEnsNode(fp16Node, envelopes[0], {
+      zdrErrorLeakStatus: "PASS",
+      zdrAuditRef: "doyensec-zdr-2026-11",
+      engineFingerprint: "sglang-hardened",
+    });
+
+    expect(updated.textRecords["assay.purity.tier"]).toBe("VERIFIED_FP16");
+    expect(updated.textRecords["assay.zdr.error_leak_check"]).toBe("PASS");
+    expect(updated.textRecords["assay.zdr.audit_ref"]).toBe("doyensec-zdr-2026-11");
+    expect(updated.textRecords["assay.engine.fingerprint"]).toBe("sglang-hardened");
+    expect(setTextCalldatas).toHaveLength(7);
   });
 });

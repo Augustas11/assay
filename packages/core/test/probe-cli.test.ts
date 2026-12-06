@@ -939,6 +939,28 @@ describe("Assay standalone CLI", () => {
         ]);
         expect(blockedHeader.code).toBe(1);
         expect(JSON.parse(blockedHeader.stdout).code).toBe("INVALID_ARGS");
+
+        // 5. Run --zdr-preflight against honest endpoint (completes cleanly with PASS)
+        const zdrRun = await runCli([
+          "--url",
+          `${baseUrl}/honest/v1`,
+          "--model",
+          "Qwen/Qwen2.5-1.5B-Instruct",
+          "--reference-url",
+          `${baseUrl}/ref/v1`,
+          "--zdr-preflight",
+          "--json",
+        ]);
+        expect(zdrRun.code).toBe(0);
+        const zdrJson = JSON.parse(zdrRun.stdout) as {
+          ok: boolean;
+          zdrPreflight?: {
+            assessment: { verdict: string; zdrSubprocessorRisk: string };
+          };
+        };
+        expect(zdrJson.ok).toBe(true);
+        expect(zdrJson.zdrPreflight?.assessment.verdict).toBe("CONSISTENT");
+        expect(zdrJson.zdrPreflight?.assessment.zdrSubprocessorRisk).toBe("LOW");
       });
     } finally {
       rmSync(workDir, { recursive: true, force: true });

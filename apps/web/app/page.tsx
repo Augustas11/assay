@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { ArenaSection } from "../components/ArenaSection";
 import { DeveloperCodeSection } from "../components/DeveloperCodeSection";
+import { DetectorProposalSection } from "../components/DetectorProposalSection";
 import { HeroSection } from "../components/HeroSection";
 import { LiveProbeSection } from "../components/LiveProbeSection";
 import { Navbar } from "../components/Navbar";
@@ -461,7 +462,7 @@ export default function AssayConsolePage() {
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {(!state || state.runtimeStatus?.mode !== "live") && (
+      {state !== null && state.runtimeStatus?.mode !== "live" && (
         <div className="w-full border-b border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-4 py-2 text-center text-[12px] font-medium text-[var(--status-warn-text)]">
           SIMULATION MODE — Showing offline fixture data and simulated x402 / HCS / escrow flows. No live payments or on-chain proofs.
         </div>
@@ -505,6 +506,7 @@ export default function AssayConsolePage() {
       />
       <LiveProbeSection />
       <DeveloperCodeSection state={state} />
+      <DetectorProposalSection />
       <TelemetryAndViralSection
         roundId={state?.arenaRound?.roundId}
         onEnterArena={scrollToArena}

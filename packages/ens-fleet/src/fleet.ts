@@ -142,11 +142,20 @@ export function createInitialEnsFleet(options: {
   return out;
 }
 
+export interface ApplyEnsScorecardOptions {
+  zdrErrorLeakStatus?: "PASS" | "LEAKS_INPUT" | "UPSTREAM_EXPOSED" | "UNKNOWN";
+  zdrAuditRef?: string;
+  engineFingerprint?: string;
+}
+
 export function applyScorecardToEnsNode(
   node: EnsFleetNode,
   envelope: SignedScorecardEnvelope,
+  options?: ApplyEnsScorecardOptions,
 ): { updated: EnsFleetNode; setTextCalldatas: `0x${string}`[] } {
   const sc = envelope.scorecard;
+  const purityTier =
+    sc.verdict === "CONSISTENT" ? "VERIFIED_FP16" : sc.verdict;
   const setTextCalldatas = [
     buildSetTextCalldata(node.ensName, "assay.latest.verdict", sc.verdict),
     buildSetTextCalldata(
@@ -161,6 +170,45 @@ export function applyScorecardToEnsNode(
     ),
   ];
 
+  const extraRecords: Record<string, string> = {
+    "assay.purity.tier": purityTier,
+  };
+  if (options) {
+    setTextCalldatas.push(
+      buildSetTextCalldata(node.ensName, "assay.purity.tier", purityTier),
+    );
+    if (options.zdrErrorLeakStatus) {
+      extraRecords["assay.zdr.error_leak_check"] = options.zdrErrorLeakStatus;
+      setTextCalldatas.push(
+        buildSetTextCalldata(
+          node.ensName,
+          "assay.zdr.error_leak_check",
+          options.zdrErrorLeakStatus,
+        ),
+      );
+    }
+    if (options.zdrAuditRef) {
+      extraRecords["assay.zdr.audit_ref"] = options.zdrAuditRef;
+      setTextCalldatas.push(
+        buildSetTextCalldata(
+          node.ensName,
+          "assay.zdr.audit_ref",
+          options.zdrAuditRef,
+        ),
+      );
+    }
+    if (options.engineFingerprint) {
+      extraRecords["assay.engine.fingerprint"] = options.engineFingerprint;
+      setTextCalldatas.push(
+        buildSetTextCalldata(
+          node.ensName,
+          "assay.engine.fingerprint",
+          options.engineFingerprint,
+        ),
+      );
+    }
+  }
+
   const updated: EnsFleetNode = {
     ...node,
     lastUpdatedAt: sc.windowEnd,
@@ -171,6 +219,7 @@ export function applyScorecardToEnsNode(
       "assay.latest.scorecard_sha256": envelope.scorecardSha256,
       "assay.latest.top1_rate": sc.overallTop1Rate.toFixed(4),
       "assay.latest.mean_logprob": sc.overallMeanLogprob.toFixed(4),
+      ...extraRecords,
     },
   };
 
