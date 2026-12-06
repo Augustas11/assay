@@ -143,7 +143,7 @@ function createEmptyLiveArenaRound(): ArenaRoundState {
     targetCommitment:
       "0x0000000000000000000000000000000000000000000000000000000000000000",
     claimedModelId: "No active round opened on-chain yet",
-    bondEth: "0.005",
+    bondEth: "0.001",
     bountyPoolHbar: 0,
     bountyEth: "0.00",
     liveMode: true,
@@ -161,7 +161,7 @@ function createInitialArenaRound(): ArenaRoundState {
     status: "SEALED",
     targetCommitment: TARGET_COMMITMENT,
     claimedModelId: "Qwen/Qwen2.5-1.5B-Instruct (FP16)",
-    bondEth: "0.005",
+    bondEth: "0.001",
     bountyPoolHbar: 42.0,
     revealedTargetEns: null,
     revealedEndpoint: null,
@@ -249,6 +249,8 @@ function resolveEvmChainName(chainId: number): string {
   switch (chainId) {
     case 8453:
       return "Base Mainnet";
+    case 84532:
+      return "Base Sepolia";
     case 1:
       return "Ethereum Mainnet";
     case 295:
@@ -663,7 +665,7 @@ export class AssayClearinghouse {
       (e) => e.verdict !== groundTruth,
     );
 
-    const bondNum = Number(this.arenaRound.bondEth) || 0.005;
+    const bondNum = Number(this.arenaRound.bondEth) || 0.001;
     const basePool = this.liveArenaMode
       ? Number(this.arenaRound.bountyEth ?? this.arenaRound.bountyPoolHbar) || 0
       : this.arenaRound.bountyPoolHbar;
