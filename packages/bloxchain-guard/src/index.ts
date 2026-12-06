@@ -261,6 +261,31 @@ export async function verifyArenaBondReceipt(params: {
   };
 }
 
+async function isAuthorizedGovernanceTx(params: {
+  rpcUrl: string;
+  arenaAddress: `0x${string}`;
+  expectedChainId?: number;
+  receipt: { from: string; to?: string | null };
+  client: ReturnType<typeof makeRpcClient>;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const gov = await readArenaGovernance(params);
+  const govLower = gov.toLowerCase();
+  if (
+    params.receipt.from.toLowerCase() === govLower ||
+    params.receipt.to?.toLowerCase() === govLower
+  ) {
+    return { ok: true };
+  }
+  const govCode = await params.client.getCode({ address: gov }).catch(() => undefined);
+  if (govCode && govCode !== "0x") {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    reason: `Governance sender ${params.receipt.from} is not governance ${gov}`,
+  };
+}
+
 /** Verify `RoundOpened` receipt and governance sender on-chain before storing sealed preimage. */
 export async function verifyArenaRoundOpenedReceipt(params: {
   rpcUrl: string;
@@ -282,12 +307,13 @@ export async function verifyArenaRoundOpenedReceipt(params: {
   if (!fetched.ok) return { verified: false, reason: fetched.reason };
 
   if (params.requireGovernanceSender !== false) {
-    const gov = await readArenaGovernance(params);
-    if (fetched.receipt.from.toLowerCase() !== gov.toLowerCase()) {
-      return {
-        verified: false,
-        reason: `RoundOpened sender ${fetched.receipt.from} is not governance ${gov}`,
-      };
+    const auth = await isAuthorizedGovernanceTx({
+      ...params,
+      receipt: fetched.receipt,
+      client: fetched.client,
+    });
+    if (!auth.ok) {
+      return { verified: false, reason: auth.reason };
     }
   }
 
@@ -374,12 +400,13 @@ export async function verifyArenaSettledReceipt(params: {
   const fetched = await fetchArenaReceiptAndLogs(params);
   if (!fetched.ok) return { verified: false, reason: fetched.reason };
 
-  const gov = await readArenaGovernance(params);
-  if (fetched.receipt.from.toLowerCase() !== gov.toLowerCase()) {
-    return {
-      verified: false,
-      reason: `RoundSettled sender ${fetched.receipt.from} is not governance ${gov}`,
-    };
+  const auth = await isAuthorizedGovernanceTx({
+    ...params,
+    receipt: fetched.receipt,
+    client: fetched.client,
+  });
+  if (!auth.ok) {
+    return { verified: false, reason: auth.reason };
   }
 
   for (const log of fetched.decodedLogs) {

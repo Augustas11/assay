@@ -480,4 +480,74 @@ describe("@assay/bloxchain-guard", () => {
       },
     );
   });
+
+  it("accepts Safe smart-account governance receipts where tx.from is signer and tx.to is governance", async () => {
+    const arenaAddr = "0x1111111111111111111111111111111111111111" as const;
+    const safeGovAddr = "0x4444444444444444444444444444444444444444" as const;
+    const ownerEoa = "0x5555555555555555555555555555555555555555" as const;
+    const commitment = `0x${"ef".repeat(32)}` as const;
+
+    const roundOpenedTopics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "RoundOpened",
+      args: { roundId: 2n, targetCommitment: commitment },
+    });
+    const roundOpenedData = encodeAbiParameters(
+      [{ type: "string" }, { type: "uint256" }, { type: "uint256" }, { type: "uint64" }],
+      ["zai-org/glm-5.3-flash-uncensored", 500_000_000_000_000n, 500_000_000_000_000n, 1_800_000_000n],
+    );
+    const settleTopics = encodeEventTopics({
+      abi: ASSAY_ARENA_ABI,
+      eventName: "RoundSettled",
+      args: { roundId: 2n },
+    });
+    const settleData = encodeAbiParameters(
+      [{ type: "uint8" }, { type: "string" }, { type: "uint256" }, { type: "uint256" }],
+      [1, "honest-fp16.providers.assay.eth", 1n, 0n],
+    );
+
+    await withMockRpc(
+      (method, params) => {
+        if (method === "eth_blockNumber") return "0x64";
+        if (method === "eth_call") {
+          return encodeAbiParameters([{ type: "address" }], [safeGovAddr]);
+        }
+        if (method === "eth_getTransactionReceipt") {
+          const hash = params[0] as string;
+          return {
+            status: "0x1",
+            blockNumber: "0x64",
+            from: ownerEoa,
+            to: safeGovAddr,
+            logs: [
+              {
+                address: arenaAddr,
+                topics: hash.endsWith("01") ? roundOpenedTopics : settleTopics,
+                data: hash.endsWith("01") ? roundOpenedData : settleData,
+              },
+            ],
+          };
+        }
+        return null;
+      },
+      async (rpcUrl) => {
+        const opened = await verifyArenaRoundOpenedReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash: `0x${"00".repeat(31)}01`,
+        });
+        expect(opened.verified).toBe(true);
+        expect(opened.roundId).toBe(2n);
+
+        const settled = await verifyArenaSettledReceipt({
+          rpcUrl,
+          arenaAddress: arenaAddr,
+          txHash: `0x${"00".repeat(31)}02`,
+          roundId: 2n,
+        });
+        expect(settled.verified).toBe(true);
+        expect(settled.groundTruthVerdict).toBe(1);
+      },
+    );
+  });
 });
