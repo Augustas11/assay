@@ -20,6 +20,8 @@ export const metadata: Metadata = {
     "Open agentic verification marketplace for AI compute purity. Catch silent quantization and model swaps with prefill logprobs, Hedera HCS proofs, ENSv2 discovery, and Bloxchain escrow guardrails.",
 };
 
+const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("assay-theme");var r=document.documentElement;if(t==="light"||t==="dark"){r.dataset.theme=t;r.classList.remove("dark","light");r.classList.add(t);}else{r.dataset.theme="dark";r.classList.add("dark");}}catch(e){}})();`;
+
 export default function RootLayout({
   children,
 }: {
@@ -28,9 +30,14 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      data-theme="dark"
+      suppressHydrationWarning
       className={`dark ${figtree.variable} ${jetbrainsMono.variable}`}
     >
-      <body className="min-h-screen antialiased bg-[#1a1a1a] text-[#fbfbfb] selection:bg-[#afff9f] selection:text-[#1a1a1a]">
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
+      <body className="min-h-screen antialiased bg-[var(--bg-canvas)] text-[var(--text-primary)] selection:bg-[#afff9f] selection:text-[#1a1a1a]">
         {children}
       </body>
     </html>

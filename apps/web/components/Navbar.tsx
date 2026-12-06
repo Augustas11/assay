@@ -2,9 +2,11 @@
 
 import { useState } from "react";
 import { ArrowUpRightIcon } from "./Icons";
+import { ThemeToggle } from "./ThemeToggle";
 
 interface NavbarProps {
   busy: string | null;
+  roundId?: number;
   onRunReplay: () => void;
 }
 
@@ -21,28 +23,29 @@ export function AssayLogo() {
       >
         <path
           d="M12 2.5L20 7.1V16.9L12 21.5L4 16.9V7.1L12 2.5Z"
-          stroke="#afff9f"
+          stroke="var(--accent-ink)"
           strokeWidth="1.5"
         />
         <path
           d="M8.5 15.5L12 7L15.5 15.5M9.8 13H14.2"
-          stroke="#fbfbfb"
+          stroke="var(--text-primary)"
           strokeWidth="1.5"
           strokeLinecap="square"
         />
       </svg>
-      <span className="font-display text-[15px] font-bold tracking-[0.14em] uppercase leading-none text-[#fbfbfb]">
+      <span className="font-display text-[15px] font-bold tracking-[0.14em] uppercase leading-none text-[var(--text-primary)]">
         ASSAY
       </span>
     </span>
   );
 }
 
-export function Navbar({ busy, onRunReplay }: NavbarProps) {
+export function Navbar({ busy, roundId, onRunReplay }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const roundLabel = String(roundId ?? 4).padStart(2, "0");
 
   return (
-    <header className="sticky top-0 z-50 w-full border-b border-[#333333] bg-[#1a1a1a]/95 backdrop-blur-md">
+    <header className="sticky top-0 z-50 w-full border-b border-[var(--border-hairline)] bg-[var(--bg-nav)] backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-[1400px] items-center justify-between px-4 sm:px-6">
         <div className="flex items-center gap-9">
           <a
@@ -63,56 +66,58 @@ export function Navbar({ busy, onRunReplay }: NavbarProps) {
           >
             <AssayLogo />
           </a>
-          <nav className="hidden md:flex items-center gap-7 text-[14px] font-medium leading-none text-[#c9c9c9]">
+          <nav className="hidden md:flex items-center gap-7 text-[14px] font-medium leading-none text-[var(--text-secondary)]">
             <a
               href="#arena"
-              className="inline-flex items-center leading-none hover:text-[#fbfbfb] transition-colors"
+              className="inline-flex items-center leading-none hover:text-[var(--text-primary)] transition-colors"
             >
               Arena
             </a>
             <a
               href="#leaderboard"
-              className="inline-flex items-center leading-none hover:text-[#fbfbfb] transition-colors"
+              className="inline-flex items-center leading-none hover:text-[var(--text-primary)] transition-colors"
             >
               Leaderboard
             </a>
             <a
               href="#workbench"
-              className="inline-flex items-center leading-none hover:text-[#fbfbfb] transition-colors"
+              className="inline-flex items-center leading-none hover:text-[var(--text-primary)] transition-colors"
             >
               Workbench
             </a>
             <a
               href="#api"
-              className="inline-flex items-center leading-none hover:text-[#fbfbfb] transition-colors"
+              className="inline-flex items-center leading-none hover:text-[var(--text-primary)] transition-colors"
             >
               BYO Agent
             </a>
             <a
               href="#faq"
-              className="inline-flex items-center leading-none hover:text-[#fbfbfb] transition-colors"
+              className="inline-flex items-center leading-none hover:text-[var(--text-primary)] transition-colors"
             >
               FAQ
             </a>
           </nav>
         </div>
 
-        <div className="flex items-center gap-3 sm:gap-4">
+        <div className="flex items-center gap-2.5 sm:gap-3.5">
           <button
             onClick={onRunReplay}
             disabled={busy !== null}
-            className="hidden sm:inline-flex h-[34px] items-center text-[14px] font-medium leading-none text-[#c9c9c9] hover:text-[#fbfbfb] transition-colors cursor-pointer disabled:opacity-50"
+            className="hidden sm:inline-flex h-[34px] items-center text-[14px] font-medium leading-none text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer disabled:opacity-50"
           >
             {busy === "replay" ? "Verifying..." : "Verify replay"}
           </button>
 
+          <ThemeToggle />
+
           <a
             href="#arena"
             onClick={() => setMobileOpen(false)}
-            className="inline-flex h-[34px] items-center gap-2 rounded-[7px] border border-[#afff9f] bg-transparent px-3.5 text-[14px] font-medium leading-none text-[#fbfbfb] hover:bg-[#afff9f]/10 transition-colors"
+            className="inline-flex h-[34px] items-center gap-2 rounded-[7px] border border-[var(--accent-border)] bg-transparent px-3.5 text-[14px] font-medium leading-none text-[var(--text-primary)] hover:bg-[var(--accent-tint)] transition-colors"
           >
-            <span>Enter Round #04</span>
-            <ArrowUpRightIcon className="h-3.5 w-3.5 text-[#afff9f]" />
+            <span>Enter Round #{roundLabel}</span>
+            <ArrowUpRightIcon className="h-3.5 w-3.5 text-[var(--accent-ink)]" />
           </a>
 
           <button
@@ -120,7 +125,7 @@ export function Navbar({ busy, onRunReplay }: NavbarProps) {
             onClick={() => setMobileOpen((prev) => !prev)}
             aria-label="Toggle navigation"
             aria-expanded={mobileOpen}
-            className="inline-flex md:hidden h-[34px] w-[34px] items-center justify-center rounded-[7px] border border-[#333333] text-[#c9c9c9] hover:border-[#555555] hover:text-[#fbfbfb] transition-colors cursor-pointer"
+            className="inline-flex md:hidden h-[34px] w-[34px] items-center justify-center rounded-[7px] border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           >
             <svg
               className="h-4 w-4"
@@ -151,40 +156,40 @@ export function Navbar({ busy, onRunReplay }: NavbarProps) {
       {mobileOpen && (
         <nav
           aria-label="Mobile navigation"
-          className="md:hidden border-t border-[#2b2b2b] bg-[#161616] px-4 py-3 flex flex-col gap-2 text-[14px] font-medium text-[#c9c9c9]"
+          className="md:hidden border-t border-[var(--border-subtle)] bg-[var(--bg-surface-alt)] px-4 py-3 flex flex-col gap-2 text-[14px] font-medium text-[var(--text-secondary)]"
         >
           <a
             href="#arena"
             onClick={() => setMobileOpen(false)}
-            className="py-1.5 hover:text-[#fbfbfb]"
+            className="py-1.5 hover:text-[var(--text-primary)]"
           >
             Arena
           </a>
           <a
             href="#leaderboard"
             onClick={() => setMobileOpen(false)}
-            className="py-1.5 hover:text-[#fbfbfb]"
+            className="py-1.5 hover:text-[var(--text-primary)]"
           >
             Leaderboard
           </a>
           <a
             href="#workbench"
             onClick={() => setMobileOpen(false)}
-            className="py-1.5 hover:text-[#fbfbfb]"
+            className="py-1.5 hover:text-[var(--text-primary)]"
           >
             Workbench
           </a>
           <a
             href="#api"
             onClick={() => setMobileOpen(false)}
-            className="py-1.5 hover:text-[#fbfbfb]"
+            className="py-1.5 hover:text-[var(--text-primary)]"
           >
             BYO Agent
           </a>
           <a
             href="#faq"
             onClick={() => setMobileOpen(false)}
-            className="py-1.5 hover:text-[#fbfbfb]"
+            className="py-1.5 hover:text-[var(--text-primary)]"
           >
             FAQ
           </a>
@@ -195,7 +200,7 @@ export function Navbar({ busy, onRunReplay }: NavbarProps) {
               onRunReplay();
             }}
             disabled={busy !== null}
-            className="sm:hidden py-1.5 text-left text-[#afff9f] hover:underline disabled:opacity-50"
+            className="sm:hidden py-1.5 text-left text-[var(--accent-ink)] hover:underline disabled:opacity-50"
           >
             {busy === "replay" ? "Verifying..." : "Verify replay"}
           </button>

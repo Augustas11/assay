@@ -28,27 +28,30 @@ const FAQS = [
 ];
 
 interface TelemetryAndViralSectionProps {
+  roundId?: number;
   onEnterArena: () => void;
   onRunReplay: () => void;
 }
 
 export function TelemetryAndViralSection({
+  roundId,
   onEnterArena,
   onRunReplay,
 }: TelemetryAndViralSectionProps) {
   const [openFaq, setOpenFaq] = useState(0);
+  const roundLabel = String(roundId ?? 4).padStart(2, "0");
 
   return (
     <>
-      {/* Runware-style FAQ Split (#2b2b2b collapsed -> #afff9f expanded) */}
+      {/* Runware-style FAQ Split (surface collapsed -> #afff9f expanded) */}
       <section
         id="faq"
         className="mx-auto max-w-7xl px-4 sm:px-6 pt-16 pb-20 grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]"
       >
         <div>
-          <h2 className="font-display text-[42px] sm:text-[54px] font-medium leading-[1.0] tracking-[-0.03em] text-[#fbfbfb]">
+          <h2 className="font-display text-[42px] sm:text-[54px] font-medium leading-[1.0] tracking-[-0.03em] text-[var(--text-primary)]">
             Frequently asked{" "}
-            <span className="text-[#8f8f8f]">questions</span>
+            <span className="text-[var(--text-muted)]">questions</span>
           </h2>
         </div>
 
@@ -61,8 +64,8 @@ export function TelemetryAndViralSection({
                 onClick={() => setOpenFaq(i)}
                 className={`w-full text-left rounded-[12px] p-5 transition-colors duration-200 cursor-pointer ${
                   open
-                    ? "bg-[#afff9f] text-[#1a1a1a]"
-                    : "bg-[#2b2b2b] text-[#fbfbfb] hover:bg-[#333333]"
+                    ? "bg-[#afff9f] text-[#1a1a1a] border border-[#141414]/15"
+                    : "bg-[var(--bg-accordion)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-accordion-hover)]"
                 }`}
               >
                 <div className="flex items-center justify-between gap-4">
@@ -71,7 +74,7 @@ export function TelemetryAndViralSection({
                     {open ? (
                       <MinusIcon className="h-4 w-4" />
                     ) : (
-                      <PlusIcon className="h-4 w-4 text-[#c9c9c9]" />
+                      <PlusIcon className="h-4 w-4 text-[var(--text-secondary)]" />
                     )}
                   </span>
                 </div>
@@ -88,7 +91,7 @@ export function TelemetryAndViralSection({
 
       {/* Clean Matte Lime Pre-Footer CTA Banner */}
       <section className="mx-auto max-w-[1400px] px-4 sm:px-6 pb-16">
-        <div className="rounded-[16px] bg-[#afff9f] p-8 sm:p-12 text-[#1a1a1a] flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
+        <div className="rounded-[16px] border border-[#141414]/10 bg-[#afff9f] p-8 sm:p-12 text-[#1a1a1a] flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
           <div className="max-w-xl space-y-2">
             <h2 className="font-display text-3xl sm:text-5xl font-medium tracking-[-0.03em] leading-[1.02]">
               Stake, audit, and catch cheating AI models.
@@ -102,7 +105,7 @@ export function TelemetryAndViralSection({
               onClick={onEnterArena}
               className="inline-flex h-12 items-center gap-3 rounded-[7px] bg-[#1a1a1a] px-6 text-sm font-semibold text-[#fbfbfb] hover:bg-black transition-colors cursor-pointer"
             >
-              <span>Enter Round #04</span>
+              <span>Enter Round #{roundLabel}</span>
               <ArrowUpRightIcon className="h-4 w-4 text-[#afff9f]" />
             </button>
             <button
@@ -117,8 +120,8 @@ export function TelemetryAndViralSection({
       </section>
 
       {/* Quiet Footer */}
-      <footer className="border-t border-[#333333] bg-[#141414] py-10">
-        <div className="mx-auto max-w-[1400px] px-4 sm:px-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between text-xs text-[#8f8f8f]">
+      <footer className="border-t border-[var(--border-hairline)] bg-[var(--bg-surface-subtle)] py-10">
+        <div className="mx-auto max-w-[1400px] px-4 sm:px-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between text-xs text-[var(--text-muted)]">
           <div className="flex items-center gap-4">
             <AssayLogo />
             <span>Purity testing for AI compute · MIT License</span>

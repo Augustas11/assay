@@ -456,13 +456,17 @@ export default function AssayConsolePage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#1a1a1a] text-[#fbfbfb]">
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {(!state || state.runtimeStatus?.mode !== "live") && (
-        <div className="w-full border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-center text-[12px] font-medium text-amber-200">
+        <div className="w-full border-b border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-4 py-2 text-center text-[12px] font-medium text-[var(--status-warn-text)]">
           SIMULATION MODE — Showing offline fixture data and simulated x402 / HCS / escrow flows. No live payments or on-chain proofs.
         </div>
       )}
-      <Navbar busy={busy} onRunReplay={() => void triggerReplay()} />
+      <Navbar
+        busy={busy}
+        roundId={state?.arenaRound?.roundId}
+        onRunReplay={() => void triggerReplay()}
+      />
       <HeroSection
         state={state}
         replay={replay}
@@ -496,8 +500,9 @@ export default function AssayConsolePage() {
         onBuyScorecard={(p) => void triggerBuyScorecard(p)}
       />
       <LiveProbeSection />
-      <DeveloperCodeSection />
+      <DeveloperCodeSection state={state} />
       <TelemetryAndViralSection
+        roundId={state?.arenaRound?.roundId}
         onEnterArena={scrollToArena}
         onRunReplay={() => void triggerReplay()}
       />

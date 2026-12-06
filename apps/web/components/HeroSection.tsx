@@ -41,7 +41,7 @@ export function HeroSection({
     <section id="top" className="mx-auto max-w-[1400px] px-4 sm:px-6 pt-4 pb-12">
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-12 lg:min-h-[calc(100svh-104px)] lg:max-h-[760px]">
         {/* Left 8-Col Architectural Sculpture Hero */}
-        <div className="relative lg:col-span-8 overflow-hidden rounded-[14px] border border-[#333333] bg-[#181a16] p-7 sm:p-12 flex flex-col justify-between min-h-[460px]">
+        <div className="relative lg:col-span-8 overflow-hidden rounded-[14px] border border-[var(--border-hairline)] bg-[#181a16] p-7 sm:p-12 flex flex-col justify-between min-h-[460px]">
           <Image
             src="/images/hero-sculpture.png"
             alt="Matte dark olive architectural blocks"
@@ -107,7 +107,7 @@ export function HeroSection({
         </div>
 
         {/* Right 4-Col Matte GPU Silicon Tensor Die Panel */}
-        <div className="relative lg:col-span-4 overflow-hidden rounded-[14px] border border-[#2b2b2b] bg-[#111111] p-6 sm:p-7 flex flex-col justify-between min-h-[420px]">
+        <div className="relative lg:col-span-4 overflow-hidden rounded-[14px] border border-[var(--border-hairline)] bg-[#111111] p-6 sm:p-7 flex flex-col justify-between min-h-[420px]">
           <div className="flex items-center gap-2 text-[12px] font-medium tracking-[0.04em] text-[#afff9f]">
             <span className="h-1.5 w-1.5 rounded-full bg-[#afff9f]" />
             <span>{roundStatusLabel}</span>
@@ -138,20 +138,20 @@ export function HeroSection({
 
       {/* Flat Tabular Replay Verification Strip */}
       {replay && (
-        <div className="mt-4 rounded-[12px] border border-[#333333] bg-[#1c1c1c] overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#333333] px-5 py-3">
-            <div className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#afff9f]">
+        <div className="mt-4 rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-5 py-3">
+            <div className="inline-flex items-center gap-2 text-[13px] font-semibold text-[var(--accent-ink)]">
               <CheckIcon className="h-4 w-4" />
               <span>Deterministic replay passed in {replay.durationMs}ms</span>
             </div>
-            <span className="text-[12px] text-[#8f8f8f]">
+            <span className="text-[12px] text-[var(--text-muted)]">
               Offline fixture replay · JCS + Ed25519 + EIP-712 verified locally
             </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-[13px] tabular-nums">
               <thead>
-                <tr className="border-b border-[#2b2b2b] text-[#8f8f8f]">
+                <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
                   <th className="px-5 py-2.5 font-medium">Provider ENS</th>
                   <th className="px-5 py-2.5 font-medium">Capability</th>
                   <th className="px-5 py-2.5 font-medium">Top-1 Rate</th>
@@ -160,10 +160,10 @@ export function HeroSection({
                   <th className="px-5 py-2.5 font-medium">Signatures</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#262626] text-[#e8e8e8]">
+              <tbody className="divide-y divide-[var(--border-row)] text-[var(--text-body)]">
                 {replay.checks.map((c) => (
                   <tr key={c.providerEns}>
-                    <td className="px-5 py-2.5 text-[#fbfbfb] font-medium">
+                    <td className="px-5 py-2.5 text-[var(--text-primary)] font-medium">
                       {c.providerEns}
                     </td>
                     <td className="px-5 py-2.5">
@@ -175,12 +175,12 @@ export function HeroSection({
                     <td className="px-5 py-2.5">{c.recomputedMeanLogprob.toFixed(3)}</td>
                     <td
                       className={`px-5 py-2.5 font-semibold ${
-                        c.verdict === "CONSISTENT" ? "text-[#afff9f]" : "text-rose-400"
+                        c.verdict === "CONSISTENT" ? "text-[var(--accent-ink)]" : "text-[var(--status-danger)]"
                       }`}
                     >
                       {c.verdict}
                     </td>
-                    <td className="px-5 py-2.5 text-[#8f8f8f]">
+                    <td className="px-5 py-2.5 text-[var(--text-muted)]">
                       {c.ed25519Valid && c.eip712Valid
                         ? "Ed25519 + EIP-712 valid"
                         : "Signature mismatch"}

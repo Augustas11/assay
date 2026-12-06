@@ -5,22 +5,84 @@
   --bg-canvas: #1a1a1a;
   --bg-pod: #111111;
   --bg-surface: #1c1c1c;
+  --bg-surface-subtle: #141414;
+  --bg-surface-alt: #161616;
+  --bg-code: #121212;
+  --bg-code-header: #181818;
   --bg-hover: #262626;
+  --bg-row-hover: #191919;
+  --bg-row-active: #222222;
   --bg-accordion: #2b2b2b;
+  --bg-accordion-hover: #333333;
+  --bg-nav: rgba(26, 26, 26, 0.95);
   --border-hairline: #333333;
+  --border-subtle: #2b2b2b;
+  --border-row: #262626;
   --border-strong: #454545;
   --text-primary: #fbfbfb;
+  --text-body: #e8e8e8;
   --text-secondary: #c9c9c9;
+  --text-label: #a3a3a3;
   --text-muted: #8f8f8f;
+  --text-placeholder: #5e5e5e;
   --accent-lime: #afff9f;
   --accent-lime-hover: #90f77c;
+  --accent-ink: #afff9f;
+  --accent-border: #afff9f;
+  --accent-tint: rgba(175, 255, 159, 0.10);
+  --status-danger: #fb7185;
+  --status-warn-text: #fcd34d;
+  --status-warn-bg: rgba(245, 158, 11, 0.10);
+  --status-warn-border: rgba(245, 158, 11, 0.30);
+  --scrollbar-track: #141414;
+  --scrollbar-thumb: #333333;
+  --scrollbar-thumb-hover: #454545;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-canvas: #ffffff;
+  --bg-pod: #111111;
+  --bg-surface: #f8f8f6;
+  --bg-surface-subtle: #ffffff;
+  --bg-surface-alt: #f4f4f1;
+  --bg-code: #f5f5f2;
+  --bg-code-header: #ecece8;
+  --bg-hover: #ecece8;
+  --bg-row-hover: #f6f6f3;
+  --bg-row-active: #efefeb;
+  --bg-accordion: #f3f3f0;
+  --bg-accordion-hover: #e8e8e3;
+  --bg-nav: rgba(255, 255, 255, 0.92);
+  --border-hairline: #e4e4e0;
+  --border-subtle: #ebebea;
+  --border-row: #efefec;
+  --border-strong: #cfcfc9;
+  --text-primary: #141414;
+  --text-body: #262626;
+  --text-secondary: #4f4f4f;
+  --text-label: #525252;
+  --text-muted: #6e6e6e;
+  --text-placeholder: #949490;
+  --accent-lime: #afff9f;
+  --accent-lime-hover: #90f77c;
+  --accent-ink: #15803d;
+  --accent-border: #15803d;
+  --accent-tint: rgba(21, 128, 61, 0.08);
+  --status-danger: #dc2626;
+  --status-warn-text: #92400e;
+  --status-warn-bg: #fffbeb;
+  --status-warn-border: #fcd34d;
+  --scrollbar-track: #f4f4f1;
+  --scrollbar-thumb: #d4d4ce;
+  --scrollbar-thumb-hover: #a8a8a0;
 }
 
 body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-figtree), ui-sans-serif, system-ui, sans-serif;
-  caret-color: var(--accent-lime);
+  caret-color: var(--accent-ink);
 }
 
 .font-display {
@@ -41,25 +103,25 @@ img {
 }
 
 :focus-visible {
-  outline: 1.5px solid var(--accent-lime);
+  outline: 1.5px solid var(--accent-ink);
   outline-offset: 2px;
 }
 
-/* Custom scrollbar themed to Runware neutral ramp */
+/* Custom scrollbar themed to active surface ramp */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #141414;
+  background: var(--scrollbar-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #333333;
+  background: var(--scrollbar-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #454545;
+  background: var(--scrollbar-thumb-hover);
 }
