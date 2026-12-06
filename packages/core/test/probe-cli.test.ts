@@ -797,7 +797,7 @@ describe("Assay standalone CLI", () => {
   it("supports keygen, --header, per-target model/headers in --targets, --max-tokens, --eip712-key file/env, and single-run ok:true", async () => {
     const workDir = mkdtempSync(join(tmpdir(), "assay-cli-ux-"));
     try {
-      // 1. keygen subcommand writes <prefix>.pem + <prefix>.pub.pem and returns JSON
+      // 1. keygen subcommand writes <prefix>.pem + <prefix>.pub.pem and omits privateKeyPem from stdout JSON
       const prefix = join(workDir, "auditor-ed25519");
       const keygenRes = await runCli(["keygen", "--out-prefix", prefix, "--json"]);
       expect(keygenRes.code).toBe(0);
@@ -805,12 +805,26 @@ describe("Assay standalone CLI", () => {
         ok: boolean;
         privateKeyPath: string;
         publicKeyPath: string;
-        privateKeyPem: string;
+        privateKeyPem?: string;
         publicKeyPem: string;
       };
       expect(keygenJson.ok).toBe(true);
-      expect(readFileSync(`${prefix}.pem`, "utf8")).toBe(keygenJson.privateKeyPem);
+      expect(keygenJson.privateKeyPem).toBeUndefined();
+      expect(statSync(`${prefix}.pem`).mode & 0o777).toBe(0o600);
+      expect(readFileSync(`${prefix}.pem`, "utf8")).toContain("BEGIN PRIVATE KEY");
       expect(readFileSync(`${prefix}.pub.pem`, "utf8")).toBe(keygenJson.publicKeyPem);
+
+      // keygen without --out-prefix prints both PEMs in --json stdout
+      const stdoutKeygenRes = await runCli(["keygen", "--json"]);
+      expect(stdoutKeygenRes.code).toBe(0);
+      const stdoutKeygenJson = JSON.parse(stdoutKeygenRes.stdout) as {
+        ok: boolean;
+        privateKeyPem: string;
+        publicKeyPem: string;
+      };
+      expect(stdoutKeygenJson.ok).toBe(true);
+      expect(stdoutKeygenJson.privateKeyPem).toContain("BEGIN PRIVATE KEY");
+      expect(stdoutKeygenJson.publicKeyPem).toContain("BEGIN PUBLIC KEY");
 
       // 2. --eip712-key from file path and ASSAY_EIP712_KEY env var + --header + --max-tokens + ok:true
       const evmKeyPath = join(workDir, "evm.key");

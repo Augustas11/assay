@@ -1272,8 +1272,9 @@ async function runKeygenSubcommand(rawArgv: string[]): Promise<void> {
     console.log(
       serializeJson({
         ok: true,
-        ...(privateKeyPath ? { privateKeyPath, publicKeyPath } : {}),
-        privateKeyPem: keypair.privateKeyPem,
+        ...(privateKeyPath
+          ? { privateKeyPath, publicKeyPath }
+          : { privateKeyPem: keypair.privateKeyPem }),
         publicKeyPem: keypair.publicKeyPem,
       }),
     );
