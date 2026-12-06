@@ -1,10 +1,13 @@
 import { canonicalizeJson } from "@assay/bloxchain-guard/abi";
 import { verifyEip191RevealSignature } from "@assay/bloxchain-guard";
 import {
+  analyzeZdrResellerEvidence,
   createDemoEvidenceBundles,
   scoreEvidenceBundle,
+  type ArenaRoundCategory,
   type AuditVerdict,
   type EvidenceBundle,
+  type ZdrResellerEvidenceInput,
 } from "@assay/core";
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
@@ -18,14 +21,29 @@ const VALID_VERDICTS = new Set<ValidVerdict>([
   "MODEL_SWAP",
 ]);
 
-interface PracticeChallengeSpec {
+interface WeightPracticeSpec {
+  kind: "weight";
+  category: ArenaRoundCategory;
   challengeId: string;
   title: string;
   difficulty: string;
   bundle: EvidenceBundle;
 }
 
-function getPracticeSpecs(): PracticeChallengeSpec[] {
+interface ZdrPracticeSpec {
+  kind: "zdr";
+  category: ArenaRoundCategory;
+  challengeId: string;
+  providerEns: string;
+  title: string;
+  difficulty: string;
+  claimedZdrPolicy: string;
+  zdrEvidence: ZdrResellerEvidenceInput;
+}
+
+type PracticeSpec = WeightPracticeSpec | ZdrPracticeSpec;
+
+function getPracticeSpecs(): PracticeSpec[] {
   const bundles = createDemoEvidenceBundles();
   const defs = [
     {
@@ -48,11 +66,13 @@ function getPracticeSpecs(): PracticeChallengeSpec[] {
     },
   ];
 
-  const specs: PracticeChallengeSpec[] = [];
+  const specs: PracticeSpec[] = [];
   for (const d of defs) {
     const bundle = bundles.find((b) => b.providerEns === d.providerEns);
     if (bundle) {
       specs.push({
+        kind: "weight",
+        category: "WEIGHT_PURITY",
         challengeId: d.challengeId,
         title: d.title,
         difficulty: d.difficulty,
@@ -60,6 +80,55 @@ function getPracticeSpecs(): PracticeChallengeSpec[] {
       });
     }
   }
+
+  specs.push({
+    kind: "zdr",
+    category: "ZDR_RESELLER",
+    challengeId: "practice-zdr-proxy-04",
+    providerEns: "zdr-reseller-proxy.providers.assay.eth",
+    title: "ZDR Reseller / Hidden Subprocessor Proxy (ZDR #4)",
+    difficulty: "advanced",
+    claimedZdrPolicy: "strict-single-origin-zdr-v1",
+    zdrEvidence: {
+      claimedModelId: "zai-org/glm-5.3-flash-uncensored",
+      claimedProvider: "single-tenant-zdr",
+      claimedEngine: "sglang-hardened",
+      observations: [
+        {
+          probeIndex: 1,
+          httpStatus: 200,
+          latencyMs: 245,
+          observedModel: "zai-org/glm-5.3-flash-uncensored",
+          systemFingerprint: "fp_edge_alpha_19",
+          completionIdPrefix: "chatcmpl",
+          responseHeaders: { server: "cloudflare" },
+        },
+        {
+          probeIndex: 2,
+          httpStatus: 200,
+          latencyMs: 618,
+          observedModel: "zai-org/glm-5.3-flash-uncensored",
+          systemFingerprint: "fp_upstream_vendor_77",
+          completionIdPrefix: "gen",
+          responseHeaders: {
+            server: "cloudflare",
+            via: "1.1 openrouter-edge",
+          },
+        },
+      ],
+      canaryError: {
+        httpStatus: 502,
+        errorType: "UpstreamGatewayError",
+        length: 194,
+        sha256:
+          "0x9f4a8b12d3c01e4a76b98d12f88c3b90112233445566778899aabbccddeeff11",
+        canaryReflected: true,
+        upstreamVendorHints: ["openrouter"],
+        inferredEngineHint: "third-party-gateway",
+      },
+    },
+  });
+
   return specs;
 }
 
@@ -79,9 +148,22 @@ export async function GET(req: Request) {
 
   const specs = getPracticeSpecs();
   const challenges = specs.map((spec) => {
+    if (spec.kind === "zdr") {
+      return {
+        challengeId: spec.challengeId,
+        category: spec.category,
+        title: spec.title,
+        difficulty: spec.difficulty,
+        providerEns: spec.providerEns,
+        claimedModelId: spec.zdrEvidence.claimedModelId,
+        claimedZdrPolicy: spec.claimedZdrPolicy,
+        zdrEvidence: spec.zdrEvidence,
+      };
+    }
     const { actualSimulationMode: _withheld, ...publicBundle } = spec.bundle;
     return {
       challengeId: spec.challengeId,
+      category: spec.category,
       title: spec.title,
       difficulty: spec.difficulty,
       providerEns: publicBundle.providerEns,
@@ -98,7 +180,7 @@ export async function GET(req: Request) {
       mode: "practice",
       costEth: "0",
       instructions:
-        "Score any practice challenge locally, compute its RFC 8785 JCS SHA-256 scorecard hash, and POST { challengeId, verdict, toolTag, scorecard?, scorecardSha256? } to verify your agent pipeline with zero ETH bond.",
+        "Score any WEIGHT_PURITY or ZDR_RESELLER practice challenge locally, compute its RFC 8785 JCS SHA-256 scorecard hash, and POST { challengeId, verdict, toolTag, scorecard?, scorecardSha256? } to verify your agent pipeline with zero ETH bond.",
       revealMessageFormat:
         "assay-practice-reveal:{challengeId}:{address_lowercase}:{nonce}:{expiry}",
       challenges,
@@ -141,7 +223,7 @@ export async function POST(req: Request) {
     return NextResponse.json(
       {
         error:
-          "Unknown challengeId. Expected one of: practice-fp16-01, practice-q4-02, practice-swap-03",
+          "Unknown challengeId. Expected one of: practice-fp16-01, practice-q4-02, practice-swap-03, practice-zdr-proxy-04",
       },
       { status: 400 },
     );
@@ -164,8 +246,21 @@ export async function POST(req: Request) {
     );
   }
 
-  const referenceScored = scoreEvidenceBundle(spec.bundle);
-  const expectedVerdict = referenceScored.verdict;
+  const expectedVerdict =
+    spec.kind === "zdr"
+      ? analyzeZdrResellerEvidence(spec.zdrEvidence).verdict
+      : scoreEvidenceBundle(spec.bundle).verdict;
+  const referenceMetrics =
+    spec.kind === "zdr"
+      ? analyzeZdrResellerEvidence(spec.zdrEvidence)
+      : (() => {
+          const scored = scoreEvidenceBundle(spec.bundle);
+          return {
+            overallTop1Rate: scored.overallTop1Rate,
+            overallMeanLogprob: scored.overallMeanLogprob,
+            capabilityProbePassed: scored.capabilityProbePassed,
+          };
+        })();
   const verdictCorrect = submittedVerdict === expectedVerdict;
 
   let scorecardHashCheck: "PASS" | "FAIL" | "SKIPPED" = "SKIPPED";
@@ -267,6 +362,7 @@ export async function POST(req: Request) {
     {
       ok: true,
       mode: "practice",
+      category: spec.category,
       costEth: "0",
       readyForLiveArena,
       challengeId,
@@ -274,11 +370,7 @@ export async function POST(req: Request) {
       submittedVerdict,
       expectedVerdict,
       verdictCorrect,
-      referenceMetrics: {
-        overallTop1Rate: referenceScored.overallTop1Rate,
-        overallMeanLogprob: referenceScored.overallMeanLogprob,
-        capabilityProbePassed: referenceScored.capabilityProbePassed,
-      },
+      referenceMetrics,
       checks: {
         verdict: verdictCorrect ? "PASS" : "FAIL",
         scorecardHash: scorecardHashCheck,

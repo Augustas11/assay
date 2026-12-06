@@ -9,6 +9,7 @@ import {
   sha256Hex,
   signScorecardEd25519,
   signScorecardEip712,
+  type ArenaRoundCategory,
   type EvidenceBundle,
   type SignedScorecardEnvelope,
   type ViralReceiptCard,
@@ -34,6 +35,7 @@ import {
 import { buildHederaX402Challenge, simulateX402Settlement } from "./x402.js";
 
 export type ArenaVerdict = "CONSISTENT" | "QUANT_DRIFT" | "MODEL_SWAP";
+export type { ArenaRoundCategory };
 
 export interface ArenaEntry {
   auditorEns: string;
@@ -64,6 +66,8 @@ export interface SealedRoundPreimage {
   saltHex: `0x${string}`;
   targetCommitment: `0x${string}`;
   claimedModelId: string;
+  roundCategory?: ArenaRoundCategory;
+  claimedZdrPolicy?: string;
   bondEth: string;
   bountyEth: string;
   openTxHash?: string;
@@ -86,6 +90,8 @@ export interface ArenaRoundState {
   status: "SEALED" | "REVEALED" | "SETTLED";
   targetCommitment: string;
   claimedModelId: string;
+  roundCategory?: ArenaRoundCategory;
+  claimedZdrPolicy?: string;
   bondEth: string;
   bountyPoolHbar: number;
   bountyEth?: string;
@@ -361,6 +367,8 @@ export class AssayClearinghouse {
       status: "SEALED",
       targetCommitment: preimage.targetCommitment,
       claimedModelId: preimage.claimedModelId,
+      roundCategory: preimage.roundCategory ?? "WEIGHT_PURITY",
+      ...(preimage.claimedZdrPolicy ? { claimedZdrPolicy: preimage.claimedZdrPolicy } : {}),
       bondEth: preimage.bondEth,
       bountyPoolHbar: Number(preimage.bountyEth) || 0,
       bountyEth: preimage.bountyEth,
@@ -406,12 +414,22 @@ export class AssayClearinghouse {
         ? "REVEALED"
         : "SEALED";
 
+    const resolvedCategory =
+      preimage?.roundCategory ??
+      (isSameRound ? this.arenaRound.roundCategory : undefined) ??
+      "WEIGHT_PURITY";
+    const resolvedZdrPolicy =
+      preimage?.claimedZdrPolicy ??
+      (isSameRound ? this.arenaRound.claimedZdrPolicy : undefined);
+
     this.arenaRound = {
       ...(isSameRound ? this.arenaRound : createEmptyLiveArenaRound()),
       roundId: summary.roundId,
       status: nextStatus,
       targetCommitment: summary.targetCommitment,
       claimedModelId: summary.claimedModelId,
+      roundCategory: resolvedCategory,
+      ...(resolvedZdrPolicy ? { claimedZdrPolicy: resolvedZdrPolicy } : {}),
       bondEth: summary.bondEth,
       bountyPoolHbar: Number(summary.bountyEth) || 0,
       bountyEth: summary.bountyEth,

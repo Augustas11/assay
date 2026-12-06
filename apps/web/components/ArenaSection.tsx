@@ -16,6 +16,8 @@ interface ArenaSectionProps {
     targetEns: string;
     endpointUrl: string;
     claimedModelId: string;
+    roundCategory: "WEIGHT_PURITY" | "ZDR_RESELLER";
+    claimedZdrPolicy?: string;
     bondEth: string;
     bountyEth: string;
   }) => void;
@@ -107,6 +109,10 @@ export function ArenaSection({
   const [newTargetEns, setNewTargetEns] = useState("host-01.providers.assay.eth");
   const [newEndpointUrl, setNewEndpointUrl] = useState("");
   const [newModelId, setNewModelId] = useState("zai-org/glm-5.3-flash-uncensored");
+  const [newRoundCategory, setNewRoundCategory] = useState<"WEIGHT_PURITY" | "ZDR_RESELLER">(
+    "WEIGHT_PURITY",
+  );
+  const [newZdrPolicy, setNewZdrPolicy] = useState("strict-single-origin-zdr-v1");
   const [newBondEth, setNewBondEth] = useState("0.001");
   const [newBountyEth, setNewBountyEth] = useState("0.01");
   const [settleTxInput, setSettleTxInput] = useState("");
@@ -160,6 +166,9 @@ export function ArenaSection({
       targetEns: newTargetEns,
       endpointUrl: newEndpointUrl,
       claimedModelId: newModelId,
+      roundCategory: newRoundCategory,
+      claimedZdrPolicy:
+        newRoundCategory === "ZDR_RESELLER" ? newZdrPolicy.trim() || undefined : undefined,
       bondEth: newBondEth,
       bountyEth: newBountyEth,
     });
@@ -269,6 +278,27 @@ export function ArenaSection({
                   placeholder="Claimed model ID"
                   className="w-full h-8 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[var(--text-primary)] font-mono-tech focus:border-[var(--accent-border)] focus:outline-none"
                 />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <select
+                    value={newRoundCategory}
+                    onChange={(e) =>
+                      setNewRoundCategory(e.target.value as "WEIGHT_PURITY" | "ZDR_RESELLER")
+                    }
+                    className="h-8 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[var(--text-primary)] focus:border-[var(--accent-border)] focus:outline-none"
+                  >
+                    <option value="WEIGHT_PURITY">Weight Purity (FP16 -&gt; Q4)</option>
+                    <option value="ZDR_RESELLER">ZDR Reseller / Subprocessor (ZDR #4)</option>
+                  </select>
+                  {newRoundCategory === "ZDR_RESELLER" && (
+                    <input
+                      type="text"
+                      value={newZdrPolicy}
+                      onChange={(e) => setNewZdrPolicy(e.target.value)}
+                      placeholder="Claimed ZDR policy"
+                      className="h-8 rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-[var(--text-primary)] font-mono-tech focus:border-[var(--accent-border)] focus:outline-none"
+                    />
+                  )}
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"
@@ -322,6 +352,15 @@ export function ArenaSection({
                 <span className="text-[var(--text-muted)]">Claimed model</span>
                 <span className="text-[var(--text-primary)] truncate">
                   {round?.claimedModelId ?? "Qwen/Qwen2.5-1.5B-Instruct (FP16)"}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4 py-2.5">
+                <span className="text-[var(--text-muted)]">Round category</span>
+                <span className="font-mono-tech text-[12px] text-[var(--accent-ink)] truncate">
+                  {round?.roundCategory === "ZDR_RESELLER"
+                    ? "ZDR Reseller / Hidden Subprocessor"
+                    : "Weight purity (FP16)"}
                 </span>
               </div>
 

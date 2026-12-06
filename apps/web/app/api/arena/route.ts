@@ -43,6 +43,8 @@ interface ArenaRequestBody {
   targetEns?: string;
   endpointUrl?: string;
   claimedModelId?: string;
+  roundCategory?: "WEIGHT_PURITY" | "ZDR_RESELLER";
+  claimedZdrPolicy?: string;
   bondEth?: string;
   bountyEth?: string;
   saltHex?: string;
@@ -185,6 +187,10 @@ export async function POST(req: Request) {
         roundId = curRound.roundId + (curRound.status === "SETTLED" ? 1 : 0);
       }
 
+      const roundCategory: "WEIGHT_PURITY" | "ZDR_RESELLER" =
+        body.roundCategory === "ZDR_RESELLER" ? "ZDR_RESELLER" : "WEIGHT_PURITY";
+      const claimedZdrPolicy = body.claimedZdrPolicy?.trim();
+
       const preimage = {
         roundId: Math.max(1, roundId),
         targetEns,
@@ -192,6 +198,8 @@ export async function POST(req: Request) {
         saltHex,
         targetCommitment,
         claimedModelId,
+        roundCategory,
+        ...(claimedZdrPolicy ? { claimedZdrPolicy } : {}),
         bondEth: body.bondEth?.trim() || "0.001",
         bountyEth: body.bountyEth?.trim() || "0.01",
         openTxHash,

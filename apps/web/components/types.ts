@@ -118,6 +118,8 @@ export interface StateSnapshot {
     status: "SEALED" | "REVEALED" | "SETTLED";
     targetCommitment: string;
     claimedModelId: string;
+    roundCategory?: "WEIGHT_PURITY" | "ZDR_RESELLER";
+    claimedZdrPolicy?: string;
     bondEth: string;
     bountyPoolHbar: number;
     bountyEth?: string;

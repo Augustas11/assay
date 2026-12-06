@@ -131,6 +131,8 @@ export default function AssayConsolePage() {
     targetEns: string;
     endpointUrl: string;
     claimedModelId: string;
+    roundCategory: "WEIGHT_PURITY" | "ZDR_RESELLER";
+    claimedZdrPolicy?: string;
     bondEth: string;
     bountyEth: string;
   }) {
@@ -188,6 +190,8 @@ export default function AssayConsolePage() {
           targetEns: params.targetEns,
           endpointUrl: prepData.endpointUrl ?? params.endpointUrl,
           claimedModelId: params.claimedModelId,
+          roundCategory: params.roundCategory,
+          claimedZdrPolicy: params.claimedZdrPolicy,
           bondEth: params.bondEth,
           bountyEth: params.bountyEth,
           saltHex: prepData.saltHex,
